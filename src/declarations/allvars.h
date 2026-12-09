@@ -781,6 +781,7 @@ enum iofields
   IO_DAMAGE_POROSITY_FLAWSPERMASS, /* tensile flaws per unit mass of the element's body */
   IO_FLUIDTYPE,
   IO_SPAWNED_EJECTA_ORIGIN,
+  IO_THERMAL_FB_STATE,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

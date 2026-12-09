@@ -511,6 +511,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
 #else
             if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
 #endif
+            if(stellar_feedback_is_disabled(P[ip].Type)) {continue;}
             if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
             double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP

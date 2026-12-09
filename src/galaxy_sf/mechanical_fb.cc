@@ -21,6 +21,7 @@
 int addFB_evaluate_active_check(int i, int fb_loop_iteration);
 int addFB_evaluate_active_check(int i, int fb_loop_iteration)
 {
+    if(stellar_feedback_is_disabled(P[i].Type)) {return 0;}
     if(P[i].Type <= 1) {return 0;} // note quantities used here must -not- change in the loop [hence not using mass here], b/c can change offsets for return from different processors, giving a negative mass and undefined behaviors
     if(P[i].KernelRadius <= 0) {return 0;}
     if(P[i].NumNgb <= 0) {return 0;}
@@ -88,7 +89,7 @@ void determine_where_SNe_occur(void)
 #else
         if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
 #endif
-        if(P[i].Mass<=0) {continue;}
+        if(stellar_feedback_is_disabled(P[i].Type) || P[i].Mass<=0) {continue;}
         dt = get_particle_feedback_timestep_in_physical(i, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
         if(P[i].Type == 5) {dt = P[i].dt_since_last_gas_search;}

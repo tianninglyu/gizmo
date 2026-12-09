@@ -595,6 +595,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_THERMAL_FB_STATE:
+#if defined(GALSF_FB_THERMAL) && !defined(GALSF_FB_MECHANICAL)
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *ip_int++ = (P[pindex].SNe_ThisTimeStep != 0);
+                    n++;
+                }
+#endif
+            break;
+
         case IO_AGE:		/* stellar formation time */
 #ifdef GALSF
             for(n = 0; n < pc; pindex++)
@@ -2303,6 +2314,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
             break;
 
+        case IO_THERMAL_FB_STATE:
         case IO_SINKPROGS:
         case IO_GRAINTYPE:
         case IO_EOSCOMP:
@@ -2673,6 +2685,7 @@ int get_datatype_in_block(enum iofields blocknr)
             break;
 #endif
 
+        case IO_THERMAL_FB_STATE:
         case IO_SINKPROGS:
         case IO_GRAINTYPE:
         case IO_EOSCOMP:
@@ -2772,6 +2785,7 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_PHRATE:
         case IO_KERNELRADIUS:
         case IO_SFR:
+        case IO_THERMAL_FB_STATE:
         case IO_AGE:
         case IO_OSTAR:
         case IO_DTOSTAR:
@@ -3222,6 +3236,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 1; i < 6; i++) {typelist[i] = 0;}
             return ngas;
             
+        case IO_THERMAL_FB_STATE:
         case IO_AGE:
             for(i=0; i<6; i++) {if(!((1 << i) & (valid_star_types))) {typelist[i]=0;}}
             return nstars_tot;
@@ -3383,6 +3398,13 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_SFR:
+        case IO_THERMAL_FB_STATE:
+#if defined(GALSF_FB_THERMAL) && !defined(GALSF_FB_MECHANICAL)
+            return 1;
+#else
+            return 0;
+#endif
+
         case IO_AGE:
 #ifdef GALSF
             return 1;
@@ -4143,6 +4165,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SFR:
             strncpy(label, "SFR ", 4);
             break;
+        case IO_THERMAL_FB_STATE:
+            memcpy(label, "TFBS", 4);
+            break;
         case IO_AGE:
             strncpy(label, "AGE ", 4);
             break;
@@ -4644,6 +4669,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_SFR:
             strcpy(buf, "StarFormationRate");
+            break;
+        case IO_THERMAL_FB_STATE:
+            strcpy(buf, "ThermalFeedbackDone");
             break;
         case IO_AGE:
             strcpy(buf, "StellarFormationTime");

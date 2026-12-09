@@ -98,6 +98,7 @@ void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int 
     quantities from stars. */
 double mechanical_fb_calculate_eventrates(int i, double dt)
 {
+    if(stellar_feedback_is_disabled(P[i].Type)) {return 0;}
 #if defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // FIRE-specific stellar population version: separate calculation for SNe, stellar mass loss, R-process injection //
     double SNe_rate = mechanical_fb_calculate_eventrates_SNe(i,dt);
     mechanical_fb_calculate_eventrates_Winds(i,dt);
@@ -122,9 +123,9 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
     }
 #endif
 
-#ifdef GALSF_FB_THERMAL /* STELLAR-POPULATION version: pure thermal feedback: assumes AGORA model (Kim et al., 2016 ApJ, 833, 202) where everything occurs at 5Myr exactly */
+#ifdef GALSF_FB_THERMAL /* STELLAR-POPULATION version: pure thermal feedback: uses an adjustable stellar-age threshold (AGORA default: 5 Myr) */
     if(P[i].SNe_ThisTimeStep != 0) {P[i].SNe_ThisTimeStep=-1; return 0;} // already had an event, so this particle is "done"
-    if(evaluate_stellar_age_Gyr(i) < 0.005) {return 0;} // enforce age limit of 5 Myr
+    if(evaluate_stellar_age_Gyr(i) < 0.001 * All.ThermalFBDelayMyr) {return 0;}
     P[i].SNe_ThisTimeStep = P[i].Mass*UNIT_MASS_IN_SOLAR / 91.; // 1 event per 91 solar masses
     return 1;
 #endif
@@ -151,6 +152,7 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
 
 double mechanical_fb_calculate_eventrates_SNe(int i, double dt)
 {
+    if(stellar_feedback_is_disabled(P[i].Type)) {P[i].SNe_ThisTimeStep=0; return 0;}
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && (!defined(SINGLE_STAR_FB_SNE) || defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)) /* no single-star module to use here, for these flags its in the spawn routine */
     if(is_particle_single_star_eligible(i)) {return 0;}
 #endif

@@ -43,7 +43,7 @@ void determine_where_addthermalFB_events_occur(void)
          * stars (Types 2/3) in non-cosmological sims. SSOT'd with
          * ThermalFBSpec::is_active. */
         if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
-        if(P[i].Mass <= 0) {continue;}
+        if(stellar_feedback_is_disabled(P[i].Type) || P[i].Mass <= 0) {continue;}
         check += mechanical_fb_calculate_eventrates(i,1); // this should do the calculation and add to number of SNe as needed //
     } // for (int i : ActiveParticleList) //
     (void)check;

@@ -382,7 +382,12 @@ struct global_data_all_processes
 
 #ifdef RT_ISRF_BACKGROUND
     double InterstellarRadiationFieldStrength;
+#endif
+#if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
     double RadiationBackgroundRedshift;
+#endif
+#ifdef GALSF_FB_THERMAL
+    double ThermalFBDelayMyr;
 #endif
 #ifdef RT_INFRARED
     double InitRadiationTemp;

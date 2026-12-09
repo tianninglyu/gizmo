@@ -319,6 +319,20 @@ GIZMO_GPU_FUNCTION static inline MyIDType gizmo_claim_token(int owner_task, int 
     return (MyIDType)1 + (((MyIDType)(unsigned int)owner_task << 32) | (MyIDType)(unsigned int)owner_slot);
 }
 
+GIZMO_GPU_FUNCTION static inline bool stellar_feedback_is_disabled(int type)
+{
+    switch(type)
+    {
+#ifdef GALSF_DISABLE_TYPE2_FEEDBACK
+        case 2: return true;
+#endif
+#ifdef GALSF_DISABLE_TYPE3_FEEDBACK
+        case 3: return true;
+#endif
+        default: return false;
+    }
+}
+
 GIZMO_GPU_FUNCTION static inline int is_galsf_stellar_candidate_type(int type, int comoving_on)
 {
     if(type == 4) {return 1;}

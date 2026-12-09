@@ -584,6 +584,17 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_THERMAL_FB_STATE:
+#if defined(GALSF_FB_THERMAL) && !defined(GALSF_FB_MECHANICAL)
+            for(n = 0; n < pc; n++)
+            {
+                const unsigned int done = ((unsigned int *)CommBuffer)[n];
+                if(done > 1) {printf("Invalid ThermalFeedbackDone in snapshot.\n"); endrun(1888);}
+                P[offset + n].SNe_ThisTimeStep = done ? -1 : 0;
+            }
+#endif
+            break;
+
         case IO_AGE:		/* Age of stars */
 #ifdef GALSF
             for(n = 0; n < pc; n++) {P[offset + n].StellarAge = *fp++;}
@@ -2000,6 +2011,14 @@ int read_file(char *fname, int readTask, int lastTask)
                                       }
                                       else
                                       {
+#if defined(GALSF_FB_THERMAL) && !defined(GALSF_FB_MECHANICAL)
+                                        if(RestartFlag == 2 && blocknr == IO_THERMAL_FB_STATE)
+                                        {
+                                            printf("Snapshot lacks ThermalFeedbackDone; cannot safely restore one-shot thermal feedback history.\n");
+                                            if(read_status == 0) {endrun(1888);}
+                                            read_status = 1888;
+                                        }
+#endif
                                         /* Optional HDF5 dataset absent: zero CommBuffer so empty_read_buffer's
                                          * dispatch defaults the field rather than reading stale buffer contents. */
                                         memset(CommBuffer, 0, bytes_per_blockelement * pc);

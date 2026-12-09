@@ -357,6 +357,15 @@ void begrun(void)
       All.ErrTolIntAccuracy = all.ErrTolIntAccuracy;
       All.MinGasKernelRadiusFractional = all.MinGasKernelRadiusFractional;
       All.MinGasTemp = all.MinGasTemp;
+#if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
+      All.RadiationBackgroundRedshift = all.RadiationBackgroundRedshift;
+#endif
+#if defined(COOL_METAL_LINES_BY_SPECIES) && !defined(CHIMES)
+      if(!All.ComovingIntegrationOn) {All.SpeciesTableInUse = all.SpeciesTableInUse;}
+#endif
+#ifdef GALSF_FB_THERMAL
+      All.ThermalFBDelayMyr = all.ThermalFBDelayMyr;
+#endif
       All.MinEgySpec = all.MinEgySpec; /* the energy floor set_units() derives from MinGasTemp */
       /* Which neighbour-loop and gravity-walk paths a step takes is a choice about how to compute,
        * not part of the state being resumed, so a restart is free to be given different values.
@@ -2896,9 +2905,20 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.InterstellarRadiationFieldStrength;
         id[nt++] = REAL;
 
-	strcpy(tag[nt], "Redshift_RT_Background");
-	strcpy(alternate_tag[nt], "z_background");
+#endif
+#if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
+#ifdef RT_ISRF_BACKGROUND
+        strcpy(tag[nt], "Redshift_RT_Background");
+        strcpy(alternate_tag[nt], "z_background");
+#else
+        strcpy(tag[nt], "CoolingRedshift");
+#endif
         addr[nt] = &All.RadiationBackgroundRedshift;
+        id[nt++] = REAL;
+#endif
+#ifdef GALSF_FB_THERMAL
+        strcpy(tag[nt], "ThermalFBDelayMyr");
+        addr[nt] = &All.ThermalFBDelayMyr;
         id[nt++] = REAL;
 #endif
 #ifdef RT_INFRARED
@@ -3198,6 +3218,9 @@ void read_parameter_file(char *fname)
                         endrun(886601);
                     }
 
+#if defined(COOLING) && defined(RT_ISRF_BACKGROUND)
+                    if(strcmp(buf1, "CoolingRedshift") == 0) {strcpy(buf1, "Redshift_RT_Background");}
+#endif
                     for(i = 0, j = -1; i < nt; i++)
                         if((strcmp(buf1, tag[i]) == 0) || (strcmp(buf1, alternate_tag[i]) == 0))
                         {
@@ -3502,7 +3525,12 @@ void read_parameter_file(char *fname)
 #if defined(RT_ISRF_BACKGROUND)
                 if(strcmp("InterstellarRadiationFieldStrength",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming Solar neighborhood (Draine) background radiation field (=%g) \n",tag[i],alternate_tag[i],All.InterstellarRadiationFieldStrength); continue;}
 
-                if(strcmp("Redshift_RT_Background",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming z=0 background radiation field \n",tag[i],alternate_tag[i]); continue;}
+#endif
+#if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
+                if(strcmp("CoolingRedshift",tag[i])==0 || strcmp("Redshift_RT_Background",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming z=0 background radiation field \n",tag[i],alternate_tag[i]); continue;}
+#endif
+#ifdef GALSF_FB_THERMAL
+                if(strcmp("ThermalFBDelayMyr",tag[i])==0) {All.ThermalFBDelayMyr=5.; continue;}
 #endif
 #if defined(RT_INFRARED)
                 if(strcmp("InitRadiationTemp",tag[i])==0) {*((double *)addr[i])=20.; printf("Tag %s (%s) not set in parameter file: defaulting to assuming 20K radiation temperature \n",tag[i],alternate_tag[i]); continue;}
@@ -3586,6 +3614,15 @@ void read_parameter_file(char *fname)
                 errorFlag = 1;
             }
         }
+
+#if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
+        if(!isfinite(All.RadiationBackgroundRedshift) || All.RadiationBackgroundRedshift < 0)
+        {printf("CoolingRedshift must be finite and nonnegative.\n"); errorFlag = 1;}
+#endif
+#ifdef GALSF_FB_THERMAL
+        if(!isfinite(All.ThermalFBDelayMyr) || All.ThermalFBDelayMyr < 0)
+        {printf("ThermalFBDelayMyr must be finite and nonnegative.\n"); errorFlag = 1;}
+#endif
 
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);

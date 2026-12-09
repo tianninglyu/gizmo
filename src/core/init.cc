@@ -360,7 +360,10 @@ void init(void)
             P[i].NewStar_Momentum_For_JetFeedback = 0;
 #endif
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
-            P[i].SNe_ThisTimeStep = 0;
+#if defined(GALSF_FB_THERMAL) && !defined(GALSF_FB_MECHANICAL)
+            if(RestartFlag != 2 || !is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn))
+#endif
+            {P[i].SNe_ThisTimeStep = 0;}
 #endif
 #ifdef GALSF_FB_MECHANICAL
             int k; for(k=0;k<AREA_WEIGHTED_SUM_ELEMENTS;k++) {P[i].Area_weighted_sum[k] = 0;}

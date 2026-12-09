@@ -49,6 +49,7 @@
 
 bool ThermalFBSpec::is_active(int i)
 {
+    if(stellar_feedback_is_disabled(P[i].Type)) {return false;}
     /* Cosmology-aware "is-stellar" gate — mirrors mechanical_fb.cc:75-82.
      * Pre-port thermal_fb.cc gated strictly on Type==4 regardless of cosmo
      * mode, which is a long-standing latent inconsistency with the mechfb

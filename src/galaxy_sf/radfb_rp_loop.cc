@@ -67,6 +67,7 @@ bool RadFBRPSpec::is_active(int i)
      * the canonical out-of-line accessor is retained as explicit-intent
      * documentation. */
     const struct global_data_all_processes *HostAll = gizmo_host_all_ptr();
+    if (stellar_feedback_is_disabled(P[i].Type)) return false;
     if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) return false; // stellar-candidate type (see proto.h)
     if (P[i].Mass <= 0 || !isfinite((double)P[i].Mass)) return false;
     if (P[i].KernelRadius <= 0) return false;
@@ -352,6 +353,7 @@ int radfb_rp_local_fill(int i,
     const double unit_density_in_nhcgs = unit_density_in_cgs / PROTONMASS_CGS;
 
     /* type / mass / age guards — cosmo-aware */
+    if (stellar_feedback_is_disabled(P_host[i].Type)) return 0;
     if (!is_galsf_stellar_candidate_type(P_host[i].Type, HostAll->ComovingIntegrationOn)) return 0; // stellar-candidate type (see proto.h)
     if (P_host[i].Mass <= 0 || !isfinite((double)P_host[i].Mass)) return 0;
     if (P_host[i].DensityAroundParticle <= 0) return 0;

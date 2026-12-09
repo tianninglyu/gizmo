@@ -2000,7 +2000,9 @@ void LoadMultiSpeciesTables(void)
                 ReadMultiSpeciesTables(All.SpeciesTableInUse);
             }}
     } else {
-        if(All.Time==All.TimeBegin) ReadMultiSpeciesTables(0);
+        const int i = (int) DMIN(48., 48.*log10(1. + All.RadiationBackgroundRedshift));
+        All.SpeciesTableInUse = i;
+        ReadMultiSpeciesTables(i);
     }
 }
 
@@ -2122,23 +2124,7 @@ void IonizeParamsTable(void)
 {
     int i, ilow, ihi;
     double logz, dzlow, dzhi;
-    double redshift;
-
-    if(All.ComovingIntegrationOn)
-        {redshift = 1 / All.Time - 1;}
-    else
-    {
-        /* in non-cosmological mode, still use, but adopt z=0 background */
-#ifdef RT_ISRF_BACKGROUND
-	redshift = All.RadiationBackgroundRedshift;
-#else
-        redshift = 0;
-#endif
-        /*
-         CoolTables.gJHe0 = CoolTables.gJHep = CoolTables.gJH0 = CoolTables.epsHe0 = CoolTables.epsHep = CoolTables.epsH0 = CoolTables.J_UV = 0;
-         return;
-         */
-    }
+    const double redshift = All.ComovingIntegrationOn ? 1./All.Time-1. : All.RadiationBackgroundRedshift;
 
     logz = log10(redshift + 1.0);
     ilow = 0;
@@ -2837,20 +2823,21 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
     double Lambda = 0;
     double compton_prefac_eV = 2.16e-35 / nHcgs; // multiply field in eV/cm^3 by this and temperature difference to obtain rate
 
-    double e_CMB_eV=0.262*All.cf_a3inv/All.cf_atime, T_cmb = 2.73/All.cf_atime; // CMB [energy in eV/cm^3, T in K]
+    const double a_background = All.ComovingIntegrationOn ? All.cf_atime : 1./(1.+All.RadiationBackgroundRedshift);
+    double e_CMB_eV=0.262/pow(a_background,4), T_cmb = 2.73/a_background; // CMB [energy in eV/cm^3, T in K]
     Lambda += compton_prefac_eV * n_elec * e_CMB_eV * (T-T_cmb);
 
     double uvb_atime_fac;
     KOKKOS_IF_ON_HOST((
         thread_local double last_uvb_a = -1.0, last_uvb_fac = 0.0;
-        if(All.cf_atime != last_uvb_a) {
-            last_uvb_a = All.cf_atime;
+        if(a_background != last_uvb_a) {
+            last_uvb_a = a_background;
             last_uvb_fac = 7.8e-3 * pow(last_uvb_a, 3.9) / (1. + pow(DMAX(-1. + 1./last_uvb_a, 0.001) / 1.7, 4.4));
         }
         uvb_atime_fac = last_uvb_fac;
     ))
     KOKKOS_IF_ON_DEVICE((
-        uvb_atime_fac = 7.8e-3 * pow(All.cf_atime,3.9)/(1.+pow(DMAX(-1.+1./All.cf_atime,0.001)/1.7,4.4));
+        uvb_atime_fac = 7.8e-3 * pow(a_background,3.9)/(1.+pow(DMAX(-1.+1./a_background,0.001)/1.7,4.4));
     ))
     double e_UVB_eV = shielding_factor_for_exgalbg * uvb_atime_fac; // this comes from the cosmic optical+UV backgrounds. small correction, so treat simply, and ignore when self-shielded.
     Lambda += compton_prefac_eV * n_elec * e_UVB_eV * (T-2.e4); // assume very crude approx Compton temp ~2e4 for UVB
@@ -2941,9 +2928,7 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
 KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_corrections(int target, struct gas_cell_data *cell)
 {
     double T_cmb = 2.73/All.cf_atime;
-#ifdef RT_ISRF_BACKGROUND
     if(!All.ComovingIntegrationOn) {T_cmb *= 1.+All.RadiationBackgroundRedshift;}
-#endif
 #if defined(RT_INFRARED)
     if(target >= 0)
     {
