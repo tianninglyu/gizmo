@@ -84,20 +84,6 @@ void begrun(void)
 
   read_parameter_file(ParameterFile);	/* ... read in parameters for this run */
 
-#ifdef Pre_SN
-  if(All.ComovingIntegrationOn || NUMDIMS != 3 ||
-     !isfinite(All.PreSNCenterX) || !isfinite(All.PreSNCenterY) || !isfinite(All.PreSNCenterZ) || All.PreSNSeed < 0)
-  {terminate("Pre_SN requires an isolated 3D run, a finite disc center and a nonnegative seed.");}
-  if(!isfinite(All.PreSNRadius) || All.PreSNRadius <= 0)
-  {terminate("PreSNRadius must be finite and positive.");}
-  if(!isfinite(All.PreSNHalfHeight) || All.PreSNHalfHeight < 0)
-  {terminate("PreSNHalfHeight must be finite and nonnegative.");}
-#endif
-#ifdef No_Delay_SN
-  if(All.ComovingIntegrationOn || !isfinite(All.NoDelaySNDurationMyr) || All.NoDelaySNDurationMyr < 0)
-  {terminate("No_Delay_SN requires an isolated run and a finite nonnegative NoDelaySNDurationMyr.");}
-  if(All.SnapFormat != 3) {terminate("No_Delay_SN requires SnapFormat 3 to save prompt SN state.");}
-#endif
 #ifdef GALSF_FB_THERMAL
   if(!isfinite(All.ThermalFBDelayMyr) || All.ThermalFBDelayMyr < 0)
   {terminate("ThermalFBDelayMyr must be finite and nonnegative.");}
@@ -1615,17 +1601,6 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_THERMAL
       strcpy(tag[nt], "ThermalFBDelayMyr"); addr[nt] = &All.ThermalFBDelayMyr; id[nt++] = REAL;
 #endif
-#ifdef No_Delay_SN
-      strcpy(tag[nt], "NoDelaySNDurationMyr"); addr[nt] = &All.NoDelaySNDurationMyr; id[nt++] = REAL;
-#endif
-#ifdef Pre_SN
-      strcpy(tag[nt], "PreSNCenterX"); addr[nt] = &All.PreSNCenterX; id[nt++] = REAL;
-      strcpy(tag[nt], "PreSNCenterY"); addr[nt] = &All.PreSNCenterY; id[nt++] = REAL;
-      strcpy(tag[nt], "PreSNCenterZ"); addr[nt] = &All.PreSNCenterZ; id[nt++] = REAL;
-      strcpy(tag[nt], "PreSNRadius"); addr[nt] = &All.PreSNRadius; id[nt++] = REAL;
-      strcpy(tag[nt], "PreSNHalfHeight"); addr[nt] = &All.PreSNHalfHeight; id[nt++] = REAL;
-      strcpy(tag[nt], "PreSNSeed"); addr[nt] = &All.PreSNSeed; id[nt++] = INT;
-#endif
       strcpy(tag[nt], "InitGasTemp");
       strcpy(alternate_tag[nt], "Initial_Gas_Temperature");
       addr[nt] = &All.InitGasTemp;
@@ -2549,13 +2524,6 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef GALSF_FB_THERMAL
                 if(strcmp("ThermalFBDelayMyr",tag[i])==0) {All.ThermalFBDelayMyr=5.; printf("Tag ThermalFBDelayMyr not set: defaulting to 5 Myr thermal feedback delay\n"); continue;}
-#endif
-#ifdef No_Delay_SN
-                if(strcmp("NoDelaySNDurationMyr",tag[i])==0) {All.NoDelaySNDurationMyr=250.; continue;}
-#endif
-#ifdef Pre_SN
-                if(strcmp("PreSNHalfHeight",tag[i])==0) {All.PreSNHalfHeight=0.; continue;}
-                if(strcmp("PreSNCenterZ",tag[i])==0) {All.PreSNCenterZ=0.; continue;}
 #endif
 #ifdef COOLING
                 if(strcmp("CoolingRedshift",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s not set in parameter file: defaulting to z=0 cooling background\n",tag[i]); continue;}

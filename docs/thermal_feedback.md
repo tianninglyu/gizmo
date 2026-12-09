@@ -13,7 +13,8 @@ Values must be finite and nonnegative. Feedback occurs on the first active
 feedback evaluation at or above this age, once per stellar particle. Changing
 the delay does not reset particles that have already injected feedback. The
 parameter can be changed when continuing from a restart; set it to `5` for the
-normal-delay phase. Recompile after this source change. Existing binary restart
+normal-delay phase. FIRE mechanical feedback uses its own age-dependent
+SN rates. Recompile after this source change. Existing binary restart
 files from the old executable are incompatible with the changed global parameter
 structure; use a snapshot restart when migrating from the old executable.
 
@@ -42,3 +43,15 @@ fields and does not change binary restart layouts relative to the version with
 `ThermalFBDelayMyr`. Preserve a separate backup of working checkpoints.
 Legacy binary snapshots must be produced and read using the same new block layout;
 prefer HDF5, whose missing state can be detected explicitly.
+
+## Initial stellar disk and bulge
+
+Enable `GALSF_DISABLE_TYPE2_FEEDBACK` for Type2 particles and
+`GALSF_DISABLE_TYPE3_FEEDBACK` for Type3 particles in `Config.sh`. The switches
+can be enabled independently. They suppress stellar feedback from the selected
+particle types, which still contribute to gravity.
+
+Use the original executable to finish or recover runs that used gas-centered
+pre-driving or prompt FIRE supernovae. Their native restart files depend on the
+removed configuration and particle fields. Prompt FIRE snapshots do not carry
+their spent SN budget into the standard FIRE event calculation.

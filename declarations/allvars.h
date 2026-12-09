@@ -441,13 +441,6 @@ extern struct global_data_all_processes
 #ifdef GALSF_FB_THERMAL
   double ThermalFBDelayMyr; /* stellar age threshold in physical Myr; default 5, zero for prompt feedback */
 #endif
-#ifdef No_Delay_SN
-  double NoDelaySNDurationMyr;
-#endif
-#ifdef Pre_SN
-  double PreSNCenterX, PreSNCenterY, PreSNCenterZ, PreSNRadius, PreSNHalfHeight;
-  int PreSNSeed;
-#endif
   double InitGasTemp;		/*!< may be used to set the temperature in the IC's */
   double InitGasU;		/*!< the same, but converted to thermal energy per unit mass */
   double MinGasTemp;		/*!< may be used to set a floor for the gas temperature */
@@ -1369,7 +1362,6 @@ enum iofields
   IO_DELAY_TIME_HII,
   IO_MOLECULARFRACTION,
   IO_SHOCKMACHNUM,
-  IO_PROMPT_SN_STATE,
   IO_THERMAL_FB_STATE,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };

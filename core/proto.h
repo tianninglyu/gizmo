@@ -70,11 +70,21 @@ void do_hermite_correction(void);
 int needs_new_treeforce(int i);
 #endif
 void find_timesteps(void);
+static inline bool stellar_feedback_is_disabled(int type)
+{
+    switch(type)
+    {
+#ifdef GALSF_DISABLE_TYPE2_FEEDBACK
+        case 2: return true;
+#endif
+#ifdef GALSF_DISABLE_TYPE3_FEEDBACK
+        case 3: return true;
+#endif
+        default: return false;
+    }
+}
 #ifdef GALSF
 void compute_stellar_feedback(void);
-#ifdef Pre_SN
-void determine_pre_sn_events(void);
-#endif
 #endif
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);

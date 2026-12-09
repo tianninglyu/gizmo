@@ -215,12 +215,10 @@
 # ---- explicit thermal/kinetic stellar models: i.e. models which track individual 'events' (SNe, stellar mass loss, etc) and inject energy/mass/metals/momentum directly from star particles into neighboring gas
 # -------- these modules explicitly evolve individual stars+stellar populations. Event rates (SNe rates, mass-loss rates) and associated yields, etc, are all specified in 'stellar_evolution.c'. the code will then handle the actual injection and events.
 # -------- users are encouraged to explore their own stellar evolution models and include various types of feedback (e.g. SNe, stellar mass-loss, NS mergers, etc)
-#No_Delay_SN                    # prompt core-collapse SN during FIRE-2/3 initial evolution (see galaxy_sf/No_Delay_SN.md)
-#Pre_SN                         # Hu17 stochastic gas-centered pre-driving with FIRE-3 mechanical coupling (see galaxy_sf/Pre_SN.md)
 #GALSF_FB_MECHANICAL            # explicit algorithm including thermal+kinetic/momentum terms from Hopkins+ 2018 (MNRAS, 477, 1578): manifestly conservative+isotropic, and accounts properly for un-resolved PdV work+cooling during blastwave expansion. cite Hopkins et al. 2018, MNRAS, 477, 1578, and Hopkins+ 2014 (MNRAS 445, 581)
 #GALSF_FB_THERMAL               # simple 'pure thermal energy dump' feedback: mass, metals, and thermal energy are injected locally in simple kernel-weighted fashion around young stars. tends to severely over-cool owing to lack of mechanical/kinetic treatment at finite resolution (better algorithm is mechanical)
-#GALSF_DISABLE_INITIAL_STAR_SN  # disable SN feedback from type-2 IC stars; newly formed type-4 stars retain SNe. Preserves FIRE winds and other non-SN feedback; assumes all initial stars are type 2.
-#GALSF_DISABLE_INITIAL_STAR_FEEDBACK # disable ALL stellar feedback from type-2 IC stars (SNe, winds/AGB mass and metal return, radiation, and enrichment tracers). Type-4 stars are unaffected. Supersedes GALSF_DISABLE_INITIAL_STAR_SN; assumes all initial stars are type 2.
+#GALSF_DISABLE_TYPE2_FEEDBACK  # disable stellar feedback from type-2 particles (typically the initial stellar disk)
+#GALSF_DISABLE_TYPE3_FEEDBACK  # disable stellar feedback from type-3 particles (typically the initial bulge)
 #GALSF_FB_FIRE_AGE_TRACERS=16   # enrichment-age-tracer model, for tracking stellar enrichment via passive scalar tracer 'weights' in bins of stellar age, to compute elemental abundances in postprocessing (number here = number of log-spaced bins). originally developed by A. Emerick, further developed with paper in prep by A. Wetzel, meantime cite arXiv:2203.00040
 ## ----------------------------------------------------------------------------------------------------
 # ----- FIRE simulation modules for mechanical+radiative FB with full evolution+yield tracks (Hopkins et al. 2014, Hopkins et al., 2017a, arXiv:1702.06148 and 2203.00040) ------ ##

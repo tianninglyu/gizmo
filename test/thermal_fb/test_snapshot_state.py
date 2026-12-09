@@ -6,8 +6,8 @@ root = Path(__file__).resolve().parents[2]
 def handler(path, start, end):
     text = (root / path).read_text().split(start, 1)[1].split(end, 1)[0]
     return text.replace("#ifdef GALSF_FB_THERMAL", "").replace("#endif", "")
-write = handler("file_io/io.cc", "case IO_THERMAL_FB_STATE:", "case IO_PROMPT_SN_STATE:")
-read = handler("file_io/read_ic.cc", "case IO_THERMAL_FB_STATE:", "case IO_PROMPT_SN_STATE:")
+write = handler("file_io/io.cc", "case IO_THERMAL_FB_STATE:", "case IO_OSTAR:")
+read = handler("file_io/read_ic.cc", "case IO_THERMAL_FB_STATE:", "case IO_OSTAR:")
 event = (root / "galaxy_sf/stellar_evolution.cc").read_text().split("#ifdef GALSF_FB_THERMAL /* STELLAR-POPULATION", 1)[1].split("\n", 1)[1].split("#endif", 1)[0]
 source = r"""
 #include <cassert>
@@ -30,6 +30,8 @@ P[0]={4,0,91}; P[1]={4,-1,91}; P[2]={4,2,91};
 save(); assert(buffer[0]==0 && buffer[1]==1 && buffer[2]==1);
 for(auto &p:P) p.SNe_ThisTimeStep=0;
 load();
+All.ThermalFBDelayMyr=5; age=0.004;
+assert(event(0)==0 && P[0].SNe_ThisTimeStep==0);
 All.ThermalFBDelayMyr=0; age=0;
 assert(event(0)==1); assert(event(1)==0); assert(event(2)==0);
 assert(event(0)==0);

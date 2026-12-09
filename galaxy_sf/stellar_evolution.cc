@@ -200,9 +200,7 @@ void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int 
     quantities from stars. */
 double mechanical_fb_calculate_eventrates(int i, double dt)
 {
-#ifdef GALSF_DISABLE_INITIAL_STAR_FEEDBACK
-    // Type-2 IC stars remain collisionless gravitating particles, without stellar feedback.
-    if(P[i].Type == 2)
+    if(stellar_feedback_is_disabled(P[i].Type))
     {
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
         P[i].SNe_ThisTimeStep = 0;
@@ -220,7 +218,6 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
 #endif
         return 0;
     }
-#endif
 #if defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // FIRE-specific stellar population version: separate calculation for SNe, stellar mass loss, R-process injection //
     double SNe_rate = mechanical_fb_calculate_eventrates_SNe(i,dt);
     mechanical_fb_calculate_eventrates_Winds(i,dt);
@@ -229,10 +226,6 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
     return SNe_rate;
 #endif
 
-#ifdef GALSF_DISABLE_INITIAL_STAR_SN
-    // IC stars are type 2; newly formed stellar populations are type 4.
-    if(P[i].Type == 2) {P[i].SNe_ThisTimeStep = 0; return 0;}
-#endif
 
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* SINGLE-STAR version: simple implementation of single-star wind mass-loss and SNe rates */
     if(is_particle_single_star_eligible(i))
@@ -277,59 +270,15 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
 #if defined(GALSF_FB_MECHANICAL) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
 /* functions below contain pre-calculation of event rates and energetics, masses, etc, for FIRE mechanical feedback modules */
 
-#ifdef No_Delay_SN
-#if !defined(FIRE_PHYSICS_DEFAULTS) || (FIRE_PHYSICS_DEFAULTS != 2 && FIRE_PHYSICS_DEFAULTS != 3) || !defined(GALSF_FB_MECHANICAL) || defined(Pre_SN) || defined(GALSF_FB_THERMAL) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) || defined(GALSF_SFR_IMF_VARIATION) || defined(GALSF_MERGER_STARCLUSTER_PARTICLES) || defined(GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW)
-#error "No_Delay_SN requires standard FIRE-2 or FIRE-3 stellar populations and mechanical feedback, without Pre_SN."
-#endif
-#endif
-
 double mechanical_fb_calculate_eventrates_SNe(int i, double dt)
 {
-#if defined(GALSF_DISABLE_INITIAL_STAR_SN) || defined(GALSF_DISABLE_INITIAL_STAR_FEEDBACK)
-    // Suppress both core-collapse and Ia SNe, leaving FIRE winds and other channels active.
-    if(P[i].Type == 2) {P[i].SNe_ThisTimeStep = 0; return 0;}
-#endif
+    if(stellar_feedback_is_disabled(P[i].Type)) {P[i].SNe_ThisTimeStep = 0; return 0;}
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && (!defined(SINGLE_STAR_FB_SNE) || defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)) /* no single-star module to use here, for these flags its in the spawn routine */
     if(is_particle_single_star_eligible(i)) {return 0;}
 #endif
     
     if(All.SNe_Energy_Renormalization <= 0) {return 0;}
     double star_age = evaluate_stellar_age_Gyr(i), RSNe=0, agemin=0.003401, agebrk=0.01037, agemax=0.03753; // some ages in Gyr used below
-#ifdef No_Delay_SN
-    if(P[i].PromptSNState == 2) {P[i].PromptSNState = 3;}
-    if(P[i].PromptSNState == 1)
-    {
-        // Extend the paper's Bernoulli draw to stellar populations above 100 solar masses.
-        double mass_solar = P[i].Mass * UNIT_MASS_IN_SOLAR;
-#if FIRE_PHYSICS_DEFAULTS == 2
-        // Integrate the two FIRE-2 core-collapse rates (SN/Myr/solar mass).
-        double sn_per_mass = 1000. * (5.408e-4 * (0.01037 - 0.003401)
-                                    + 2.516e-4 * (0.03753 - 0.01037));
-        double expected = sn_per_mass * mass_solar;
-        double count = floor(expected);
-        if(get_random_number(P[i].ID+6) < expected - count) {count++;}
-#ifdef GALSF_SFR_IMF_SAMPLING
-        P[i].IMF_NumMassiveStars = count; // keep optional IMF bookkeeping consistent
-#endif
-#elif defined(GALSF_SFR_IMF_SAMPLING)
-        double expected = 0.0115 * mass_solar;
-        double count = P[i].IMF_NumMassiveStars;
-#else
-        double expected = mass_solar / 100.;
-        double count = floor(expected);
-        if(get_random_number(P[i].ID+6) < expected - count) {count++;}
-#endif
-        P[i].SNe_ThisTimeStep = count;
-        P[i].PromptSNState = 2;
-        return expected / (mass_solar * dt * UNIT_TIME_IN_MYR);
-    }
-#if FIRE_PHYSICS_DEFAULTS == 2
-    double prompt_cc_end = 0.03753;
-#else
-    double prompt_cc_end = 0.044;
-#endif
-    if(P[i].PromptSNState == 3 && star_age <= prompt_cc_end) {return 0;} // core-collapse budget already sampled
-#endif
     /* here we are determining an expected SNe rate, so SNe occur stochastically but with an age dependence in the population */
     // calculate: NSNe/Myr *if* each SNe had exactly 10^51 ergs; really from the energy curve [do this so we are gauranteed to get the correct SNe energy] //
 #if (GALSF_FB_FIRE_STELLAREVOLUTION == 1) || (GALSF_FB_FIRE_STELLAREVOLUTION == 2)
@@ -555,12 +504,7 @@ void particle2in_addFB_ageTracer(struct addFB_evaluate_data_in_ *in, int i)
 void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
 {
     int k; if(P[i].SNe_ThisTimeStep<=0) {in->Msne=0; return;} // no event
-    double t_gyr = evaluate_stellar_age_Gyr(i);
-#ifdef No_Delay_SN
-    bool prompt_core_collapse = P[i].PromptSNState == 2;
-    if(prompt_core_collapse) {t_gyr = 0.010;} // representative core-collapse age for the selected FIRE yields
-#endif
-    int SNeIaFlag=0; if(t_gyr > 0.03753) {SNeIaFlag=1;}; /* assume SNe before critical time are core-collapse, later are Ia */
+    double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag=0; if(t_gyr > 0.03753) {SNeIaFlag=1;}; /* assume SNe before critical time are core-collapse, later are Ia */
     double Msne=10.5; if(SNeIaFlag) {Msne=1.4;} // average ejecta mass for single event (normalized to give total mass loss correctly)
 #ifdef METALS
     double yields[NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION]={0}; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne); // call subroutine to collect the yields
@@ -569,9 +513,6 @@ void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
     in->Msne = P[i].SNe_ThisTimeStep * (Msne/UNIT_MASS_IN_SOLAR); // total mass in code units
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     if(is_particle_single_star_eligible(i)) {in->Msne = P[i].Mass;} // conserve mass and destroy star completely
-#endif
-#ifdef No_Delay_SN
-    if(prompt_core_collapse) {in->Msne = DMIN(in->Msne, 0.9 * P[i].Mass);}
 #endif
     double SNeEgy = All.SNe_Energy_Renormalization*P[i].SNe_ThisTimeStep * 1.0e51/UNIT_ENERGY_IN_CGS; // assume each SNe has 1e51 erg
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
