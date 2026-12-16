@@ -345,9 +345,6 @@ GIZMO_GPU_FUNCTION static inline MyIDType gizmo_claim_token(int owner_task, int 
 
 GIZMO_GPU_FUNCTION static inline bool stellar_feedback_is_disabled(int type)
 {
-#ifdef GALSF_SN_PREDRIVE
-    if(type == 2 || type == 3 || type == 4) {return true;}
-#endif
     switch(type)
     {
 #ifdef GALSF_DISABLE_TYPE2_FEEDBACK

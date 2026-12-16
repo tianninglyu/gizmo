@@ -39,21 +39,27 @@ from stellar age. Native restart files must use a compatible build layout.
 
 ## Thermal SN pre-driving
 
-For a dedicated isolated preparation run, build with these Config.sh options
+Add `GALSF_SN_PREDRIVE` to Config.sh for an independent thermal source
+in isolated runs (`ComovingIntegrationOn 0`). It runs throughout the
+simulation. Choose cooling, star formation and stellar feedback separately.
+For example, use the following for cooling and pre-driving alone, with
+no star formation or stellar feedback preset.
 
 ```text
-FIRE_PHYSICS_DEFAULTS=3
+COOLING
 GALSF_SN_PREDRIVE
 ```
 
-Use ComovingIntegrationOn 0 and choose the duration with TimeMax. This
-mode replaces star formation with gas-triggered heating and suppresses
-Type 2, 3 and 4 stellar feedback throughout the run. When written, the snapshot SFR
-reports zero. For production, rebuild without GALSF_SN_PREDRIVE and use
-the prepared snapshot as fresh initial conditions. Use native restarts
-only to continue a preparation run with the same build.
+With `FIRE_PHYSICS_DEFAULTS=3`, the FIRE preset also enables cooling,
+star formation and stellar feedback. All enabled sources add to the gas
+energy budget. The Type 2 and Type 3 switches above apply to stellar
+sources only. Snapshot SFR follows the normal star formation model.
 
-After cooling, each active gas element with hydrogen number density
+For a separate preparation phase, choose its duration with TimeMax,
+then rebuild without GALSF_SN_PREDRIVE and use the prepared snapshot as
+fresh initial conditions. Continue native restarts with the same build.
+
+After any cooling and before star formation, each active gas element with hydrogen number density
 strictly above 0.1 cm^-3 draws an event count with mean
 0.002 (m_gas / 100 Msun) dt / t_ff, where t_ff = sqrt(3 pi / (32 G rho)).
 The standard GIZMO Poisson sampler uses a Gaussian approximation for

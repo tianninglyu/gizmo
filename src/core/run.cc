@@ -12,9 +12,6 @@
 #include "../core/proto.h"
 #ifdef GALSF_SN_PREDRIVE
 #include "../declarations/gpu_rng.h"
-#if FIRE_PHYSICS_DEFAULTS != 3 || defined(GALSF_FB_THERMAL) || defined(RANDOM_DISK_SN)
-#error "GALSF_SN_PREDRIVE requires FIRE-3 without additional SN drivers"
-#endif
 #endif
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
@@ -937,7 +934,8 @@ void calculate_non_standard_physics(void)
 #endif
 #ifdef GALSF_SN_PREDRIVE
     apply_sn_predriving(); // after cooling, before selection of the next timestep
-#elif defined(GALSF) /* star/sink particle formation */
+#endif
+#ifdef GALSF /* star/sink particle formation */
     star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
 #endif
