@@ -106,9 +106,10 @@ struct HydroForceNeighborData
     int                   j;
     struct particle_data *P;
     struct gas_cell_data *CellP;
+    struct particle_data *P_write;              /* canonical live P for atomic wakeup writes */
     int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
     int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
-    unsigned char        *wakeup_dirty_ptr;     /* WakeupDirty sidecar base */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
 };
 
 /* DeviceContext extension. UVM pointers backing the per-call scratch the
@@ -119,7 +120,7 @@ struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
 {
     int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
     int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
-    unsigned char *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* UVM double[num_active * NUM_ISMDUSTCHEM_PASSIVE_SCALARS]; host-precomputed
      * per-active passive scalars (legacy density_gpu.cc:169-188). nullptr when
@@ -147,6 +148,9 @@ struct HydroForceSpec
      * AccumData is order-independent. Threaded eval re-orders the SAME atomics
      * Mode A already applies -> EpsilonAtomic (not bitwise). */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;
+    static constexpr bool modeb_allow_self_overlap       = true; /* j-writes (wakeup max, MFV dMass atomic-add) are write-only; self eval may overlap round-0 peer exchange */
+    static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk + Riemann solver parallelizes from N >= 16 */
+    static constexpr bool mode_b_sym_step_cache_consumer = true; /* read-only hit against GradientsSpec cache; runner invalidates on scope exit */
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy hydro_evaluate_gpu CSR consumer). */
@@ -161,6 +165,14 @@ struct HydroForceSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = true;
     static constexpr bool           uses_ghost_write_detector  = true;
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
+     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage.
+     * P[] fields read by HydroForceSpec are unchanged since grad_iter=0, so reuse
+     * the corridor's HBM P[] slice when its freshness tuple matches and stream CellP[] only. */
+    static constexpr bool                mode_a_hbm_ro_mirror    = true;
+    static constexpr ModeAHbmMirrorPatch mode_a_hbm_mirror_patch = ModeAHbmMirrorPatch::KeepPCopyCellP;
+#endif
 
     /* Broad active predicate matching the legacy GPU walker's row source
      * `gizmo_sym_active_indices` (Type==0 && Mass>0). */
@@ -455,8 +467,7 @@ struct HydroForceSpec
             for(int k2 = 0; k2 < 2; k2++) { local.CosmicRayAlfvenEnergy[k][k2] = kc[i].CosmicRayAlfvenEnergyPred[k][k2]; }
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
-            local.CR_number_to_energy_ratio[k] = kc[i].CosmicRay_Number_in_Bin[k] / (kc[i].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
-            local.CR_number_to_energy_ratio[k] *= kc[i].Flux_Number_to_Energy_Correction_Factor[k];
+            local.CR_number_to_energy_ratio[k] = CR_return_flux_number_to_energy_ratio(i, k, kc);
 #endif
         }
 #endif
@@ -501,9 +512,10 @@ struct HydroForceSpec
         nb.j                  = j;
         nb.P                  = ctx.P;
         nb.CellP              = ctx.CellP;
+        nb.P_write            = (ctx.P_write != nullptr) ? ctx.P_write : ctx.P;
         nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
         nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
-        nb.wakeup_dirty_ptr   = ctx.wakeup_dirty_base;
+        nb.wakeup_dirty       = ctx.wakeup_dirty;
         return nb;
     }
 
@@ -549,8 +561,8 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr, HYDRO_PAIR_HYDRO_PASS, nullptr,
-            active.precomp);
+            neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr,
+            active.precomp, nullptr, neighbor.P_write);
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.
@@ -561,6 +573,14 @@ struct HydroForceSpec
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
+    static bool device_writeback_enabled(const neighbor_loop_args& args, int num_active);
+    static void apply_active_writeback_device(const neighbor_loop_args& args,
+                                              const int *d_active_chunk,
+                                              int chunk_offset,
+                                              int chunk_count,
+                                              const AccumData *d_accums,
+                                              struct particle_data *P_canon,
+                                              struct gas_cell_data *CellP_canon);
 
     /* Peer-rank accum merge (Mode B remote). Body in hydro_force_loop.cc:
      * additive for most fields, MAX for MaxSignalVel + MaxShockMachNumber +
@@ -654,7 +674,7 @@ struct HydroForceSpec
 #endif
 #ifdef COSMIC_RAY_FLUID
         MERGE_ADD(Face_DivVel_ForAdOps);
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         MERGE_ADD(DtCREgyNewInjectionFromShocks);
 #endif
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {

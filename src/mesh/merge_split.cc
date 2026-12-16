@@ -8,11 +8,13 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <signal.h>
+#include <unordered_set>
 #include "../system/eigen_symmetric.h"
 
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
 #include "ghost_writeback.h"   /* ghost_get_num_local/num_ghosts */
 #include "../core/wakeup_sidecar.h"
@@ -23,6 +25,7 @@
 #include "../solids/ism_dust_chemistry_functions.h"
 #endif
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
+#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView / MutableView for TreeRearrangeBatch */
 #include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "../system/gpu_particles_arena.h"
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
@@ -126,6 +129,9 @@ int does_particle_need_to_be_merged(int i)
        diffusion-free, finest-resolution reference case. */
     return 0;
 #endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    if(P[i].Type == 4 && P[i].StarIdx > 0) {return 0;} /* an IMF-sampled star is one physical star, never merged */
+#endif
 #ifdef PREVENT_PARTICLE_MERGE_SPLIT
     return 0;
 #else
@@ -210,9 +216,12 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         dt_to_ramp_refinement = 1.e-6; // testing [for specific time chosen, hard-coded but change as needed]
         double minimum_refinement_mass_in_solar = 0.003; // aims at 0.01 effective
         
-        double mcrit_0=1.*(4000.), T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, MJ = 9.e6 * pow( 1 + T_eff/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs);
+        double mcrit_0=1.*(4000.), m_ref_mJ = 0.003;
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
+        double T_eff = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * CellP[i].InternalEnergyPred, nH_cgs = CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, MJ = 9.e6 * pow( 1 + T_eff/1.e4, 1.5) / sqrt(1.e-12 + nH_cgs);
         if(All.ComovingIntegrationOn) {MJ *= pow(1. + (100.*COSMIC_BARYON_DENSITY_CGS) / (CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_CGS), 3);}
-        double m_ref_mJ = 0.001 * MJ;
+        m_ref_mJ = 0.001 * MJ;
+#endif
         int j; double r2=0,r2min=MAX_REAL_NUMBER;
         for(j=0;j<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;j++)
         {
@@ -222,6 +231,8 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         r2 = r2min; // want minimum distance to nearest refinement center
         
         double rbh = sqrt(r2) * UNIT_LENGTH_IN_PC/1000.;
+        double r_pc = rbh*1000., r0, f0=1;
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2)
         if(rbh > 1.e-10 && isfinite(rbh) && rbh < 1.e10)
         {
             double mc=1.e10, m_r1=DMIN(mcrit_0, 7.e3), m_r2=10.*m_r1, m_r3=10.*m_r2, r1=1., r2=10., r3=20.;
@@ -229,15 +240,12 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
             {if(rbh<r3) {mc=m_r2*exp(log(m_r3/m_r2)*log(rbh/r2)/log(r3/r2));} else {mc=m_r3*pow(rbh/r3,3);}}}
             m_ref_mJ = DMIN(m_ref_mJ , mc);
         }
-        double r_pc = rbh*1000.,r0, f0=1, target_slope=1.2;
+        double target_slope=1.2;
         double slope=0; slope = target_slope * (1. - exp(-(All.Time - All.TimeBegin) / dt_to_ramp_refinement)); // gradually ramp up refinement from snapshot
 
         double t_00 = All.TimeBegin;
 #if(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=1)
         t_00 = 0.1843705; // testing [for specific time chosen, hard-coded but change as needed]
-#endif
-#if(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
-        t_00 = -0.2; // want this to be negative so skip the ramp step for these runs
 #endif
         double dtau = (All.Time - t_00) / dt_to_ramp_refinement, dtdelay=0.1, tfinal=1.;
         if(dtau < dtdelay) {slope=0;} else {slope=target_slope * (1. - exp(- ((dtau-dtdelay) / (tfinal - dtdelay)) ));} // alt model
@@ -250,11 +258,16 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
         r0=10.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
         if(dtau < 6.*dtdelay) {slope*=0;} else if(dtau < 7.*dtdelay) {slope*=(dtau-6.*dtdelay)/dtdelay;}
         r0=1.; if(r_pc<r0) {f0 *= pow(r_pc/r0,slope);}
+#else
+        (void)dt_to_ramp_refinement;
+#endif
         
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=2) /* simpler refinement for even smaller-scale simulations */
         mcrit_0 = m_ref_mJ = 0.003; minimum_refinement_mass_in_solar = 4.e-8; f0 = 1; // 'baseline' resolution & maximum resolution target
+#if !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
         r0 = 0.01; if(r_pc < r0) {f0 *= pow(r_pc/r0 , 2);} // simple additional refinement criterion vs radius interior to inner radius
         f0 = DMAX(pow(r_pc / r0, 4) , 1.e-4); // alternate, steeper falloff
+#endif
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=3)
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES>=4)
         mcrit_0 = m_ref_mJ = 0.009; f0 = 1; r0 = 0.3; if(r_pc > r0) {f0 *= pow(r_pc/r0 , 1.5);}
@@ -526,7 +539,20 @@ void merge_and_split_particles(void)
            The later proposal, in list order, waits for the next pass, where its partner and result may differ. This only sees the
            merges of this rank; two ranks can still, rarely, produce the same point across a domain boundary. A merge that would
            land exactly on a cell that is already there (e.g. two cells two lattice spacings apart) waits too. */
-        std::set<std::array<double,3>> merged_positions_this_pass;
+        struct MergePosHash {
+            size_t operator()(const std::array<double,3> &a) const noexcept {
+                size_t h = 0;
+                for (int k = 0; k < 3; k++) {
+                    double v = (a[k] == 0.0) ? 0.0 : a[k]; /* canonicalize -0.0 and +0.0 */
+                    uint64_t bits = 0; memcpy(&bits, &v, sizeof(bits));
+                    bits ^= bits >> 33; bits *= 0xff51afd7ed558ccdULL; bits ^= bits >> 33;
+                    h ^= (size_t)bits + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                return h;
+            }
+        };
+        std::unordered_set<std::array<double,3>, MergePosHash> merged_positions_this_pass;
+        if (num_src > 16) {merged_positions_this_pass.reserve((size_t)num_src / 4 + 16);}
         for (int aa = 0; aa < num_src; aa++) {
             i = ms_src_idx[aa];
             /* A particle already claimed as somebody's merge target must not also
@@ -671,6 +697,9 @@ void merge_and_split_particles(void)
                     }
 #endif
                     if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                    if ((j>=0) && (P[j].Type==4) && (P[j].StarIdx>0)) {do_allow_merger=0;} /* nor the target of a merger */
+#endif
 #ifdef HYDRO_MULTIFLUID
                     if (do_allow_merger && !same_lagrangian_fluid_id(P[i].FluidType, P[j].FluidType)) {do_allow_merger = 0;}
 #endif
@@ -747,16 +776,36 @@ void merge_and_split_particles(void)
     }
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
+    std::vector<int> shadow_touched;
+    int shadow_count = 0;
+    host_walk_shadow_ptr(&shadow_count);
+    auto note_shadow_change = [&](int index) {
+        if(shadow_count == 0) {return;}
+        if(shadow_touched.size() + 1 >= (size_t)(shadow_count / 4)) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+            return;
+        }
+        try {shadow_touched.push_back(index);}
+        catch(const std::bad_alloc &) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+        }
+    };
     int failed_splits = 0; /* record failed splits to output warning message */
     for (size_t aa_apply = 0; aa_apply < ms_flagged.size(); aa_apply++) {
         i = ms_flagged[aa_apply];
         if (Ptmp[i].flag == 1) { // merge this particle
-            int did_merge = merge_particles_ij(i, Ptmp[i].target_index, Ptmp[i].target_share);
+            const int j_merge = Ptmp[i].target_index;
+            int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
+            /* Even a rejected merge can normalize a nonpositive mass to zero. */
+            note_shadow_change(i);
+            note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
-            if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
+            if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
@@ -766,8 +815,12 @@ void merge_and_split_particles(void)
      because we only do splits in the beginning of a domain decomposition step, where this will be called as soon as
      the particle re-order is completed. but it is still useful to keep here in case this changes (and to note what needs
      to be done for any more complicated splitting operations */
-    do_box_wrapping();
+    do_box_wrapping(false);
 #endif
+    if(shadow_count > 0) {
+        host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
+                                                NumPart + n_particles_split);
+    }
     myfree(Ptmp);
     
     {
@@ -1025,8 +1078,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy; CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy; /* pending energy (not specific): partition with the mass */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks = mass_of_new_particle * CellP[i].DtCREgyNewInjectionFromShocks; CellP[i].DtCREgyNewInjectionFromShocks -= CellP[j].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        CellP[j].CRShock = CellP[i].CRShock;
+        CellP[j].CRShock.remaining = mass_of_new_particle * CellP[i].CRShock.remaining;
+        CellP[i].CRShock.remaining -= CellP[j].CRShock.remaining;
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         CellP[j].Sink_CR_Energy_Available_For_Injection = mass_of_new_particle * CellP[i].Sink_CR_Energy_Available_For_Injection; CellP[i].Sink_CR_Energy_Available_For_Injection -= CellP[j].Sink_CR_Energy_Available_For_Injection;
@@ -1183,6 +1240,9 @@ int merge_particles_ij(int i, int j, double target_share)
         P[j].Mass = 0; if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
         return 0;
     }
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    if((P[i].Type==4 && P[i].StarIdx>0) || (P[j].Type==4 && P[j].StarIdx>0)) {return 0;} /* IMF-sampled stars are never merged */
+#endif
     double mtot = P[j].Mass + P[i].Mass;
     double wt_i = P[i].Mass / mtot;
     double wt_j = P[j].Mass / mtot;
@@ -1244,6 +1304,14 @@ int merge_particles_ij(int i, int j, double target_share)
 #ifdef GALSF
         if(P[i].Type==4 && P[j].Type==4) // couple extra potentially-important fields to carry for star particles
         {
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+            P[j].vel_of_nearest_special = P[j].vel_of_nearest_special * wt_j + P[i].vel_of_nearest_special * wt_i;
+            P[j].acc_of_nearest_special = P[j].acc_of_nearest_special * wt_j + P[i].acc_of_nearest_special * wt_i;
+            P[j].StellarDilationCharAccel = P[j].StellarDilationCharAccel * wt_j + P[i].StellarDilationCharAccel * wt_i;
+            P[j].StellarDilationBoundWeight = P[j].StellarDilationBoundWeight * wt_j + P[i].StellarDilationBoundWeight * wt_i;
+            P[j].StellarDilationCandidate = DMIN(P[j].StellarDilationCandidate, P[i].StellarDilationCandidate);
+            P[j].StellarDilationRadius = DMIN(P[j].StellarDilationRadius, P[i].StellarDilationRadius);
+#endif
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
             P[j].unspawned_snia_mass += P[i].unspawned_snia_mass;
             P[j].unspawned_wind_mass += P[i].unspawned_wind_mass;
@@ -1651,8 +1719,28 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[j].Injected_Sink_Energy += CellP[i].Injected_Sink_Energy; /* pending energy (not specific): the survivor keeps both */
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
     CellP[j].DtCREgyNewInjectionFromShocks += CellP[i].DtCREgyNewInjectionFromShocks;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+    {
+        auto &src = CellP[i].CRShock;
+        auto &dst = CellP[j].CRShock;
+        const double e_src = src.available(All.Ti_Current), e_dst = dst.available(All.Ti_Current);
+        dst.accepted_expiry = DMAX(src.accepted_expiry, dst.accepted_expiry);
+        if(e_src > 0. && e_dst > 0.) {
+            const double total = e_src + e_dst;
+            dst.speed = (e_src / total) * src.speed + (e_dst / total) * dst.speed;
+            dst.expiry = DMIN(src.expiry, dst.expiry);
+            dst.remaining = total;
+        } else if(e_src > 0.) {
+            dst.remaining = e_src;
+            dst.speed = src.speed;
+            dst.expiry = src.expiry;
+        } else if(!(e_dst > 0.)) {
+            dst.clear_balance();
+        }
+        src = {};
+    }
 #endif
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
     CellP[j].Sink_CR_Energy_Available_For_Injection += CellP[i].Sink_CR_Energy_Available_For_Injection;
@@ -1831,7 +1919,9 @@ struct TreeRearrangeBatch {
         SlotEntry e;
         e.slot = s;
         e.map_val = s;
-        e.next_cur = (Nextnode && s >= 0 && s < All.TreeParticleSlots) ? eval_map(Nextnode[s]) : -1;
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        const int *next_src = (hv && hv->nextnode && s >= 0 && s < hv->tree_slots) ? hv->nextnode : Nextnode;
+        e.next_cur = (next_src && s >= 0 && s < All.TreeParticleSlots) ? eval_map(next_src[s]) : -1;
         slots.push_back(e);
         if(s + 1 > part_scan_end && s + 1 <= All.TreeParticleSlots) {part_scan_end = s + 1;}
         return (int) slots.size() - 1;
@@ -1853,6 +1943,7 @@ struct TreeRearrangeBatch {
             Father[a] = Father[b];
             Father[b] = tmp_f;
         }
+        mode_b_host_tree_swap_father(a, b);
         const int n = (int) slots.size();
         for(int k = 0; k < n; k++) {
             if(slots[k].map_val == a) {slots[k].map_val = b;}
@@ -1923,6 +2014,14 @@ struct TreeRearrangeBatch {
             const int max_nodes = MaxNodes;
             int *const next_arr = Nextnode;
             struct NODE *const nodes_arr = Nodes_base;
+            ModeBHostTreeMutableView hmv = {};
+            const int use_host_tree = mode_b_host_tree_mutable_view_if_ready(&hmv)
+                                      && (p_end <= hmv.tree_slots)
+                                      && (n_pseudo <= hmv.ntopleaves)
+                                      && (n_local <= hmv.num_nodes)
+                                      && (tree_base == hmv.tree_base);
+            int *const hnext_arr = use_host_tree ? hmv.nextnode : nullptr;
+            ModeBHostNode *const hnodes_arr = use_host_tree ? hmv.nodes : nullptr;
 
             if(npairs == 1) {
                 const int k0 = pairs[0].key, v0 = pairs[0].val;
@@ -1931,20 +2030,33 @@ struct TreeRearrangeBatch {
                 #pragma omp parallel for schedule(static) if(use_omp_p)
 #endif
                 for(int i = 0; i < p_end; i++) {
-                    if(next_arr[i] == k0) {next_arr[i] = v0;}
+                    if(use_host_tree) {
+                        if(hnext_arr[i] == k0) {hnext_arr[i] = v0; next_arr[i] = v0;}
+                    } else {
+                        if(next_arr[i] == k0) {next_arr[i] = v0;}
+                    }
                 }
                 for(int i = 0; i < n_pseudo; i++) {
                     if(DomainTask[i] == ThisTask) {continue;}
-                    if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
+                    if(use_host_tree) {
+                        if(hnext_arr[pseudo_base + i] == k0) {hnext_arr[pseudo_base + i] = v0; next_arr[pseudo_base + i] = v0;}
+                    } else {
+                        if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
+                    }
                 }
 #ifdef _OPENMP
                 const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
                 #pragma omp parallel for schedule(static) if(use_omp_n)
 #endif
                 for(int kk = 0; kk < n_local + n_foreign; kk++) {
-                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
-                    if(nodes_arr[idx].u.d.nextnode == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
-                    if(nodes_arr[idx].u.d.sibling  == k0) {rearrange_set_node_sibling (tree_base + idx, v0);}
+                    if(use_host_tree && kk < n_local) {
+                        if(hnodes_arr[kk].nextnode == k0) {hnodes_arr[kk].nextnode = v0; rearrange_set_node_nextnode(tree_base + kk, v0);}
+                        if(hnodes_arr[kk].sibling  == k0) {hnodes_arr[kk].sibling  = v0; rearrange_set_node_sibling (tree_base + kk, v0);}
+                    } else {
+                        const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                        if(nodes_arr[idx].u.d.nextnode == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                        if(nodes_arr[idx].u.d.sibling  == k0) {rearrange_set_node_sibling (tree_base + idx, v0);}
+                    }
                 }
             } else if(npairs == 2) {
                 const int k0 = pairs[0].key, v0 = pairs[0].val;
@@ -1954,28 +2066,37 @@ struct TreeRearrangeBatch {
                 #pragma omp parallel for schedule(static) if(use_omp_p)
 #endif
                 for(int i = 0; i < p_end; i++) {
-                    const int v = next_arr[i];
-                    if(v == k0) {next_arr[i] = v0;}
-                    else if(v == k1) {next_arr[i] = v1;}
+                    const int v = use_host_tree ? hnext_arr[i] : next_arr[i];
+                    if(v == k0) {if(use_host_tree) {hnext_arr[i] = v0;} next_arr[i] = v0;}
+                    else if(v == k1) {if(use_host_tree) {hnext_arr[i] = v1;} next_arr[i] = v1;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
                     if(DomainTask[i] == ThisTask) {continue;}
-                    const int v = next_arr[pseudo_base + i];
-                    if(v == k0) {next_arr[pseudo_base + i] = v0;}
-                    else if(v == k1) {next_arr[pseudo_base + i] = v1;}
+                    const int v = use_host_tree ? hnext_arr[pseudo_base + i] : next_arr[pseudo_base + i];
+                    if(v == k0) {if(use_host_tree) {hnext_arr[pseudo_base + i] = v0;} next_arr[pseudo_base + i] = v0;}
+                    else if(v == k1) {if(use_host_tree) {hnext_arr[pseudo_base + i] = v1;} next_arr[pseudo_base + i] = v1;}
                 }
 #ifdef _OPENMP
                 const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
                 #pragma omp parallel for schedule(static) if(use_omp_n)
 #endif
                 for(int kk = 0; kk < n_local + n_foreign; kk++) {
-                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
-                    const int vn = nodes_arr[idx].u.d.nextnode;
-                    if(vn == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
-                    else if(vn == k1) {rearrange_set_node_nextnode(tree_base + idx, v1);}
-                    const int vs = nodes_arr[idx].u.d.sibling;
-                    if(vs == k0) {rearrange_set_node_sibling(tree_base + idx, v0);}
-                    else if(vs == k1) {rearrange_set_node_sibling(tree_base + idx, v1);}
+                    if(use_host_tree && kk < n_local) {
+                        const int vn = hnodes_arr[kk].nextnode;
+                        if(vn == k0) {hnodes_arr[kk].nextnode = v0; rearrange_set_node_nextnode(tree_base + kk, v0);}
+                        else if(vn == k1) {hnodes_arr[kk].nextnode = v1; rearrange_set_node_nextnode(tree_base + kk, v1);}
+                        const int vs = hnodes_arr[kk].sibling;
+                        if(vs == k0) {hnodes_arr[kk].sibling = v0; rearrange_set_node_sibling(tree_base + kk, v0);}
+                        else if(vs == k1) {hnodes_arr[kk].sibling = v1; rearrange_set_node_sibling(tree_base + kk, v1);}
+                    } else {
+                        const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                        const int vn = nodes_arr[idx].u.d.nextnode;
+                        if(vn == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                        else if(vn == k1) {rearrange_set_node_nextnode(tree_base + idx, v1);}
+                        const int vs = nodes_arr[idx].u.d.sibling;
+                        if(vs == k0) {rearrange_set_node_sibling(tree_base + idx, v0);}
+                        else if(vs == k1) {rearrange_set_node_sibling(tree_base + idx, v1);}
+                    }
                 }
             } else {
 #ifdef _OPENMP
@@ -1983,37 +2104,54 @@ struct TreeRearrangeBatch {
                 #pragma omp parallel for schedule(static) if(use_omp_p)
 #endif
                 for(int i = 0; i < p_end; i++) {
-                    const int v = next_arr[i];
+                    const int v = use_host_tree ? hnext_arr[i] : next_arr[i];
                     const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
-                    if(nv != v) {next_arr[i] = nv;}
+                    if(nv != v) {if(use_host_tree) {hnext_arr[i] = nv;} next_arr[i] = nv;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
                     if(DomainTask[i] == ThisTask) {continue;}
-                    const int v = next_arr[pseudo_base + i];
+                    const int v = use_host_tree ? hnext_arr[pseudo_base + i] : next_arr[pseudo_base + i];
                     const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
-                    if(nv != v) {next_arr[pseudo_base + i] = nv;}
+                    if(nv != v) {if(use_host_tree) {hnext_arr[pseudo_base + i] = nv;} next_arr[pseudo_base + i] = nv;}
                 }
 #ifdef _OPENMP
                 const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
                 #pragma omp parallel for schedule(static) if(use_omp_n)
 #endif
                 for(int kk = 0; kk < n_local + n_foreign; kk++) {
-                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
-                    const int vn = nodes_arr[idx].u.d.nextnode;
-                    const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
-                    if(nvn != vn) {rearrange_set_node_nextnode(tree_base + idx, nvn);}
-                    const int vs = nodes_arr[idx].u.d.sibling;
-                    const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
-                    if(nvs != vs) {rearrange_set_node_sibling(tree_base + idx, nvs);}
+                    if(use_host_tree && kk < n_local) {
+                        const int vn = hnodes_arr[kk].nextnode;
+                        const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
+                        if(nvn != vn) {hnodes_arr[kk].nextnode = nvn; rearrange_set_node_nextnode(tree_base + kk, nvn);}
+                        const int vs = hnodes_arr[kk].sibling;
+                        const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
+                        if(nvs != vs) {hnodes_arr[kk].sibling = nvs; rearrange_set_node_sibling(tree_base + kk, nvs);}
+                    } else {
+                        const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                        const int vn = nodes_arr[idx].u.d.nextnode;
+                        const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
+                        if(nvn != vn) {rearrange_set_node_nextnode(tree_base + idx, nvn);}
+                        const int vs = nodes_arr[idx].u.d.sibling;
+                        const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
+                        if(nvs != vs) {rearrange_set_node_sibling(tree_base + idx, nvs);}
+                    }
                 }
             }
+            if(!use_host_tree) {mode_b_host_tree_invalidate(false);}
+            else {mode_b_host_tree_note_bound_change();}
         }
 
         /* Publish exact Nextnode[slot] for every touched particle slot (superseding any scan rewrite). */
+        ModeBHostTreeMutableView hmv_tail = {};
+        const int have_hmv_tail = mode_b_host_tree_mutable_view_if_ready(&hmv_tail);
         for(size_t k = 0; k < slots.size(); k++) {
             const int s = slots[k].slot;
-            if(s >= 0 && s < All.TreeParticleSlots) {Nextnode[s] = slots[k].next_cur;}
+            if(s >= 0 && s < All.TreeParticleSlots) {
+                Nextnode[s] = slots[k].next_cur;
+                if(have_hmv_tail && s < hmv_tail.tree_slots) {hmv_tail.nextnode[s] = slots[k].next_cur;}
+            }
         }
+        if(have_hmv_tail) {mode_b_host_tree_note_bound_change();}
         slots.clear();
     }
 };
@@ -2053,7 +2191,7 @@ void remove_particle_from_treewalk(int i){
     'deletion', the standard procedure should be to set the deleted particle mass to zero, and then let this routine
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail)
 {
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
@@ -2068,6 +2206,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     /* With imported ghosts in [num_local, NumPart) this would scan ghost slots into the gas block,
        "eliminate" zero-mass ghost copies and shrink NumPart under the pool. */
     if(ghost_require_no_live_pool_for_layout_change("rearrange_particle_sequence")) {return;}
+    gravity_last_ninter_invalidate();
     int i, j, flag = 0, flag_sum, j_next;
     int count_elim, count_gaselim, count_sink_elim;
     long long tot_elim, tot_gaselim, tot_sink_elim;   /* summed over ranks */
@@ -2083,14 +2222,38 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
      * invalidated when one of these is true, so a call that finds nothing to do
      * costs them nothing. Captured here because the counters are consumed below. */
     int identity_changed = 0;
+    bool shadow_overflow = false;
     if(Gas_split > 0) identity_changed = 1;
 #ifdef GALSF
-    if(Stars_converted) identity_changed = 1;
+    if(Stars_converted) {identity_changed = 1; shadow_overflow = true;}
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
-    if(Grains_promoted) identity_changed = 1;
+    if(Grains_promoted) {identity_changed = 1; shadow_overflow = true;}
 #endif
 
+    /* Conversion producers may change types outside the destinations tracked here.
+     * For splits and eliminations, track move destinations and repack any new tail. */
+    std::vector<int> shadow_touched;
+    const bool track_shadow = host_walk_shadow_is_populated();
+    auto note_shadow_write = [&](int slot) {
+        if(!track_shadow || shadow_overflow) {return;}
+        if(shadow_touched.size() >= 4096) {shadow_overflow = true; return;}
+        try {shadow_touched.push_back(slot);}
+        catch(const std::bad_alloc &) {shadow_overflow = true;}
+    };
+
+    const int orig_numpart = NumPart;
+#ifdef CHIMES
+    (void)gas_appended_at_tail;
+#else
+    gas_appended_at_tail = gas_appended_at_tail && Gas_split > 0;
+#ifdef GALSF
+    gas_appended_at_tail = gas_appended_at_tail && Stars_converted == 0;
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    gas_appended_at_tail = gas_appended_at_tail && Grains_promoted == 0;
+#endif
+#endif
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2115,14 +2278,84 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
         do_loop_check = 1;
     }
 #endif
+    /* Defensive superset invariant: if newly split/appended slots extended NumPart,
+     * ensure both levels of WakeupDirty cover them before any swaps run. */
+    if(WakeupDirty && WakeupDirtyValid && NumPart > orig_numpart)
+    {
+        for(int k_new = orig_numpart; k_new < NumPart; k_new++) {wakeup_sidecar_mark(k_new);}
+    }
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
     TreeRearrangeBatch tree_batch(NumPart);
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
+    int post_launch_gpu_err = 0;
+    bool append_ordered_on_device = false;
     if(do_loop_check)
     {
+        int gpu_loop_handled = 0;
+#ifndef CHIMES
+        if(gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
+        {
+            std::vector<int> gas_bad, ng_gas;
+            int n_gas_bad = 0, n_ng_gas = 0;
+            bool vec_ok = true;
+            try {
+                gas_bad.resize(1024);
+                ng_gas.resize(1024);
+            } catch(const std::bad_alloc &) {
+                vec_ok = false;
+            }
+            int rc_find = 0;
+            if(vec_ok) {
+                rc_find = gpu_domain_rearrange_find_type_swaps(N_gas, NumPart, gas_bad.data(), ng_gas.data(),
+                                                               (int) gas_bad.size(), &n_gas_bad, &n_ng_gas);
+                if(rc_find == 2) {
+                    const int need = (n_gas_bad > n_ng_gas) ? n_gas_bad : n_ng_gas;
+                    try {
+                        gas_bad.resize((size_t) need);
+                        ng_gas.resize((size_t) need);
+                    } catch(const std::bad_alloc &) {
+                        vec_ok = false;
+                    }
+                    rc_find = vec_ok ? gpu_domain_rearrange_find_type_swaps(N_gas, NumPart, gas_bad.data(), ng_gas.data(),
+                                                                            need, &n_gas_bad, &n_ng_gas) : 0;
+                }
+            }
+            if(rc_find == 1) {
+                const int n_pairs = (n_gas_bad < n_ng_gas) ? n_gas_bad : n_ng_gas;
+                const int rc_swap = (n_pairs > 0) ? gpu_domain_swap_records(gas_bad.data(), ng_gas.data(), n_pairs, 1) : 1;
+                if(rc_swap > 0) {
+                    append_ordered_on_device = gas_appended_at_tail && n_pairs > 0;
+                    const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                    for(int q = 0; q < n_pairs; q++) {
+                        const int a = gas_bad[q], b = ng_gas[q];
+                        note_shadow_write(a);
+                        note_shadow_write(b);
+                        if(has_wakeup) {
+                            const unsigned char wa = WakeupDirty[a], wb = WakeupDirty[b];
+                            WakeupDirty[a] = wb;
+                            WakeupDirty[b] = wa;
+                            if(wb) {wakeup_sidecar_mark_block_host(a >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                            if(wa) {wakeup_sidecar_mark_block_host(b >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                        if(repair_walk_links) {tree_batch.swap(a, b);}
+                        else {force_tree_swap_attachment_slots(a, b);}
+                    }
+                    if(n_pairs > 0) {flag = 1;}
+                    for(int q = n_pairs; q < n_gas_bad; q++) {endrun(181170);}
+                    gpu_loop_handled = 1;
+                } else if(rc_swap < 0) {
+                    post_launch_gpu_err = 1;
+                    shadow_overflow = true;
+                    gpu_loop_handled = 1;
+                }
+            }
+        }
+#endif
+        if(!gpu_loop_handled)
+        {
         j_next = N_gas;
         for(i = 0; i < N_gas; i++) /* loop over the gas block */
             if(P[i].Type != 0) /* and look for a particle converted to non-gas */
@@ -2135,7 +2368,16 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 if(j < NumPart-1) {j_next = j + 1;} else {j_next = NumPart - 1;}
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
+                note_shadow_write(i);
+                note_shadow_write(j);
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
+                    WakeupDirty[i] = wj;
+                    WakeupDirty[j] = wi;
+                    if(wj) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    if(wi) {wakeup_sidecar_mark_block_host(j >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 /* so we've swapped the two P[i] and P[j] */
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
@@ -2152,6 +2394,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 /* ok we've now swapped the ordering so the gas particle is still inside the block */
                 flag = 1;
             }
+        }
     }
 
     count_elim = 0;
@@ -2162,6 +2405,19 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        (common case on lightweight domain decompositions: 80 ms -> ~2 ms). */
     int numpart_local = NumPart, ngas_local = N_gas;
     int first_bad = numpart_local;
+    int gpu_scanned_dead = 0;
+    long long gpu_n_dead_gas = 0, gpu_n_dead_nongas = 0;
+    if(post_launch_gpu_err)
+    {
+        first_bad = numpart_local;
+    }
+    else if(gizmo_controlled_stop_local_reason() == NULL
+            && gpu_domain_rearrange_scan_dead(numpart_local, ngas_local, &first_bad, &gpu_n_dead_gas, &gpu_n_dead_nongas))
+    {
+        gpu_scanned_dead = 1;
+    }
+    else
+    {
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
     {
@@ -2176,19 +2432,374 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     {
         first_bad = 0;
     }
+    }
+    /* Single-source-of-truth metadata teardown for an eliminated particle slot (shared by
+     * both the two-phase parallel compaction and the serial fallback loop below). */
+    auto elim_dead_particle_metadata = [&](int idx) {
+#ifdef GALSF_RESOLVEDISM_RECORDS
+        if(P[idx].StarIdx > 0) {single_star_record_free(P[idx].StarIdx); P[idx].StarIdx = 0;}
+#endif
+        P[idx].Mass = 0;
+        if(P[idx].Type == 0) {
+            CellP[idx].Mass = 0;
+            TimeBinCountGas[P[idx].TimeBin]--;
+            count_gaselim++;
+        } else if(P[idx].Type == 5) {
+            count_sink_elim++;
+        }
+        TimeBinCount[P[idx].TimeBin]--;
+        if(TimeBinActive[P[idx].TimeBin]) {NumForceUpdate--;}
+        count_elim++;
+    };
+
+    int used_parallel_elim = post_launch_gpu_err ? 1 : 0;
+#ifndef CHIMES
+    if(!used_parallel_elim && gpu_scanned_dead && repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
+       && first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0)
+    {
+        const int n_dead = (int)(gpu_n_dead_gas + gpu_n_dead_nongas);
+        std::vector<GpuDeadMeta> dead_meta;
+        bool ok = true;
+        try {dead_meta.resize((size_t)n_dead);} catch(const std::bad_alloc &) {ok = false;}
+        int n_meta = 0;
+        if(ok && gpu_domain_rearrange_gather_dead(first_bad, numpart_local, dead_meta.data(), n_dead, &n_meta) && n_meta == n_dead)
+        {
+            int cur_n = numpart_local, cur_g = ngas_local;
+            const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+            const bool host_direct = (gizmo_gpu_memory_is_host_coherent() != 0);
+            auto copy_slot = [&](int dst, int src, int with_cells) -> bool {
+                note_shadow_write(dst);
+                if(!host_direct) {
+                    const int rc = gpu_domain_move_records(&dst, &src, 1, with_cells);
+                    if(rc > 0) {return true;}
+                    if(rc < 0) {shadow_overflow = true; return false;}
+                }
+                P[dst] = P[src];
+                if(with_cells) {CellP[dst] = CellP[src];}
+                return true;
+            };
+            for(int q = n_meta - 1; q >= 0; q--)
+            {
+                const GpuDeadMeta &m = dead_meta[(size_t)q];
+                const int idx = m.idx;
+                if(idx < 0 || idx >= cur_n) {continue;}
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
+#endif
+                if(m.type == 0) {
+                    TimeBinCountGas[m.timebin]--;
+                    count_gaselim++;
+                } else if(m.type == 5) {
+                    count_sink_elim++;
+                }
+                TimeBinCount[m.timebin]--;
+                if(TimeBinActive[m.timebin]) {NumForceUpdate--;}
+                count_elim++;
+                if(m.type == 0 && cur_g > 0)
+                {
+                    const int gas_last = cur_g - 1;
+                    if(idx != gas_last) {
+                        if(!copy_slot(idx, gas_last, 1)) {ok = false; break;}
+                        tree_batch.swap(idx, gas_last);
+                        if(has_wakeup) {
+                            const unsigned char w_gas = WakeupDirty[gas_last];
+                            WakeupDirty[idx] = w_gas;
+                            if(w_gas) {wakeup_sidecar_mark_block_host(idx >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    }
+                    const int tail = cur_n - 1;
+                    if(gas_last != tail) {
+                        if(!copy_slot(gas_last, tail, 0)) {ok = false; break;}
+                        tree_batch.swap(gas_last, tail);
+                        tree_batch.remove(tail);
+                        if(has_wakeup) {
+                            const unsigned char w_end = WakeupDirty[tail];
+                            WakeupDirty[gas_last] = w_end;
+                            WakeupDirty[tail] = 0;
+                            if(w_end) {wakeup_sidecar_mark_block_host(gas_last >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    } else {
+                        tree_batch.remove(tail);
+                        if(has_wakeup) {WakeupDirty[tail] = 0;}
+                    }
+                    cur_g--; cur_n--;
+                }
+                else
+                {
+                    const int tail = cur_n - 1;
+                    if(idx != tail) {
+                        if(!copy_slot(idx, tail, 0)) {ok = false; break;}
+                        tree_batch.swap(idx, tail);
+                        if(has_wakeup) {
+                            const unsigned char w_end = WakeupDirty[tail];
+                            WakeupDirty[idx] = w_end;
+                            WakeupDirty[tail] = 0;
+                            if(w_end) {wakeup_sidecar_mark_block_host(idx >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    } else {
+                        if(has_wakeup) {WakeupDirty[tail] = 0;}
+                    }
+                    tree_batch.remove(tail);
+                    cur_n--;
+                }
+            }
+            if(ok) {ngas_local = cur_g; numpart_local = cur_n; used_parallel_elim = 1;}
+            else {used_parallel_elim = 1;} /* post-launch device failure requested controlled stop */
+        }
+    }
+    if(!used_parallel_elim && gpu_scanned_dead && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
+       && first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0)
+    {
+        /* Device two-phase compaction: gather only dead metadata to host, build identical
+         * disjoint Phase-1 (gas) and Phase-2 (non-gas) move lists without touching HBM P[]
+         * from CPU, and execute both record-move phases in HBM before applying metadata updates. */
+        const long long n_dead_gas = gpu_n_dead_gas;
+        const long long n_dead_nongas = gpu_n_dead_nongas;
+        const long long n_dead_tot = n_dead_gas + n_dead_nongas;
+        std::vector<GpuDeadMeta> dead_meta;
+        std::vector<unsigned char> is_dead;
+        std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
+        bool vec_ok = true;
+        try {
+            dead_meta.resize((size_t) n_dead_tot);
+            is_dead.assign((size_t) (numpart_local - first_bad), 0);
+            gas_dst.reserve((size_t) n_dead_gas);
+            gas_src.reserve((size_t) n_dead_gas);
+            ng_dst.reserve((size_t) n_dead_tot);
+            ng_src.reserve((size_t) n_dead_tot);
+        } catch(const std::bad_alloc &) {
+            vec_ok = false;
+        }
+        int n_meta = 0;
+        if(vec_ok && gpu_domain_rearrange_gather_dead(first_bad, numpart_local, dead_meta.data(), (int) n_dead_tot, &n_meta)
+           && n_meta == (int) n_dead_tot)
+        {
+            for(int q = 0; q < n_meta; q++) {
+                const int idx = dead_meta[q].idx;
+                if(idx >= first_bad && idx < numpart_local) {is_dead[(size_t) (idx - first_bad)] = 1;}
+            }
+            auto host_is_dead = [&](int idx) -> bool {
+                return (idx >= first_bad) && (is_dead[(size_t) (idx - first_bad)] != 0);
+            };
+            const int new_ngas = ngas_local - (int) n_dead_gas;
+            const int new_numpart = numpart_local - (int) n_dead_tot;
+            /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
+            {
+                int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
+                int hi = ngas_local - 1;
+                while(lo < new_ngas)
+                {
+                    if(!host_is_dead(lo)) {lo++; continue;}
+                    while(hi >= new_ngas && host_is_dead(hi)) {hi--;}
+                    if(hi < new_ngas) {break;}
+                    gas_dst.push_back(lo);
+                    gas_src.push_back(hi);
+                    lo++; hi--;
+                }
+            }
+            /* Phase 2 pairing: free slots in [new_ngas, new_numpart) <- live non-gas slots in [max(new_numpart, ngas_local), numpart_local). */
+            {
+                const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                int hi = numpart_local - 1;
+                for(int lo = new_ngas; lo < new_numpart; lo++)
+                {
+                    if(lo >= ngas_local && !host_is_dead(lo)) {continue;}
+                    while(hi >= ng_src_min && host_is_dead(hi)) {hi--;}
+                    if(hi < ng_src_min) {break;}
+                    ng_dst.push_back(lo);
+                    ng_src.push_back(hi);
+                    hi--;
+                }
+            }
+            const int n_gas_mv = (int) gas_dst.size();
+            const int n_ng_mv  = (int) ng_dst.size();
+            const int rc_mv = gpu_domain_move_records_two_phase(
+                n_gas_mv > 0 ? gas_dst.data() : NULL, n_gas_mv > 0 ? gas_src.data() : NULL, n_gas_mv,
+                n_ng_mv  > 0 ? ng_dst.data()  : NULL, n_ng_mv  > 0 ? ng_src.data()  : NULL, n_ng_mv);
+            if(rc_mv > 0)
+            {
+                for(int q = 0; q < n_meta; q++) {
+                    const struct GpuDeadMeta &m = dead_meta[q];
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                    if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
+#endif
+                    if(m.type == 0) {
+                        TimeBinCountGas[m.timebin]--;
+                        count_gaselim++;
+                    } else if(m.type == 5) {
+                        count_sink_elim++;
+                    }
+                    TimeBinCount[m.timebin]--;
+                    if(TimeBinActive[m.timebin]) {NumForceUpdate--;}
+                    count_elim++;
+                }
+                const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                for(int q = 0; q < n_gas_mv; q++) {
+                    const int d = gas_dst[q], s = gas_src[q];
+                    note_shadow_write(d);
+                    force_tree_swap_attachment_slots(d, s);
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                for(int q = 0; q < n_ng_mv; q++) {
+                    const int d = ng_dst[q], s = ng_src[q];
+                    note_shadow_write(d);
+                    force_tree_swap_attachment_slots(d, s);
+                    if(has_wakeup) {
+                        const unsigned char w = WakeupDirty[s];
+                        WakeupDirty[d] = w;
+                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    }
+                }
+                if(has_wakeup) {
+                    for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
+                }
+                ngas_local = new_ngas;
+                numpart_local = new_numpart;
+                used_parallel_elim = 1;
+            }
+            else if(rc_mv < 0)
+            {
+                /* Post-launch device failure already requested controlled stop; do not replay on host. */
+                shadow_overflow = true;
+                used_parallel_elim = 1;
+            }
+        }
+    }
+#endif
+#if defined(_OPENMP) && !defined(CHIMES)
+    if(!used_parallel_elim && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+    {
+        /* Two-phase disjoint OpenMP compaction when many particles are eliminated: keeps
+         * Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */
+        long long n_dead_gas = 0, n_dead_nongas = 0;
+#pragma omp parallel for schedule(static) reduction(+:n_dead_gas, n_dead_nongas)
+        for(int k = first_bad; k < numpart_local; k++)
+        {
+            if(P[k].Mass <= 0 || !isfinite(P[k].Mass))
+            {
+                if(k < ngas_local) {n_dead_gas++;} else {n_dead_nongas++;}
+            }
+        }
+        const long long n_dead_tot = n_dead_gas + n_dead_nongas;
+        if(n_dead_tot >= 64)
+        {
+            std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
+            bool vec_ok = true;
+            try {
+                gas_dst.reserve((size_t) n_dead_gas);
+                gas_src.reserve((size_t) n_dead_gas);
+                ng_dst.reserve((size_t) n_dead_tot);
+                ng_src.reserve((size_t) n_dead_tot);
+            } catch(const std::bad_alloc &) {
+                vec_ok = false;
+            }
+            if(vec_ok)
+            {
+                const int new_ngas = ngas_local - (int) n_dead_gas;
+                const int new_numpart = numpart_local - (int) n_dead_tot;
+                for(int k = first_bad; k < numpart_local; k++)
+                {
+                    if(P[k].Mass <= 0 || !isfinite(P[k].Mass)) {elim_dead_particle_metadata(k);}
+                }
+                /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
+                {
+                    int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
+                    int hi = ngas_local - 1;
+                    while(lo < new_ngas)
+                    {
+                        if(P[lo].Mass > 0 && isfinite(P[lo].Mass)) {lo++; continue;}
+                        while(hi >= new_ngas && (P[hi].Mass <= 0 || !isfinite(P[hi].Mass))) {hi--;}
+                        if(hi < new_ngas) {break;}
+                        gas_dst.push_back(lo);
+                        gas_src.push_back(hi);
+                        lo++; hi--;
+                    }
+                }
+                const int n_gas_mv = (int) gas_dst.size();
+                for(int q = 0; q < n_gas_mv; q++) {
+                    note_shadow_write(gas_dst[q]);
+                    force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);
+                }
+                const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                if(n_gas_mv > 0) {
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_gas_mv))
+                    for(int q = 0; q < n_gas_mv; q++)
+                    {
+                        const int d = gas_dst[q], s = gas_src[q];
+                        P[d] = P[s];
+                        CellP[d] = CellP[s];
+                        if(has_wakeup) {
+                            const unsigned char w = WakeupDirty[s];
+                            WakeupDirty[d] = w;
+                            if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    }
+                }
+                /* Phase 2 pairing: free slots in [new_ngas, new_numpart) (all [new_ngas, ngas_local) plus dead
+                 * non-gas in [ngas_local, new_numpart)) <- live non-gas slots in [max(new_numpart, ngas_local), numpart_local). */
+                {
+                    const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                    int hi = numpart_local - 1;
+                    for(int lo = new_ngas; lo < new_numpart; lo++)
+                    {
+                        if(lo >= ngas_local && P[lo].Mass > 0 && isfinite(P[lo].Mass)) {continue;}
+                        while(hi >= ng_src_min && (P[hi].Mass <= 0 || !isfinite(P[hi].Mass))) {hi--;}
+                        if(hi < ng_src_min) {break;}
+                        ng_dst.push_back(lo);
+                        ng_src.push_back(hi);
+                        hi--;
+                    }
+                }
+                const int n_ng_mv = (int) ng_dst.size();
+                for(int q = 0; q < n_ng_mv; q++) {
+                    note_shadow_write(ng_dst[q]);
+                    force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);
+                }
+                if(n_ng_mv > 0) {
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ng_mv))
+                    for(int q = 0; q < n_ng_mv; q++)
+                    {
+                        const int d = ng_dst[q], s = ng_src[q];
+                        P[d] = P[s];
+                        if(has_wakeup) {
+                            const unsigned char w = WakeupDirty[s];
+                            WakeupDirty[d] = w;
+                            if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    }
+                }
+                if(has_wakeup) {
+#pragma omp parallel for schedule(static) if((numpart_local - new_numpart) >= 4096)
+                    for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
+                }
+                ngas_local = new_ngas;
+                numpart_local = new_numpart;
+                used_parallel_elim = 1;
+            }
+        }
+    }
+#endif
+    if(!used_parallel_elim)
     for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {
-            P[i].Mass = 0; if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
-            TimeBinCount[P[i].TimeBin]--;
-            if(TimeBinActive[P[i].TimeBin]) {NumForceUpdate--;}
+            const int is_gas = (P[i].Type == 0) ? 1 : 0;
+            elim_dead_particle_metadata(i);
 
-            if(P[i].Type == 0)
+            if(is_gas)
             {
-                TimeBinCountGas[P[i].TimeBin]--;
-
+                if(i != ngas_local - 1) {note_shadow_write(i);}
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_gas = WakeupDirty[ngas_local - 1];
+                    WakeupDirty[i] = w_gas;
+                    if(w_gas) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
@@ -2198,25 +2809,40 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 ChimesGasVars[ngas_local - 1].abundances = NULL; ChimesGasVars[ngas_local - 1].isotropic_photon_density = NULL; ChimesGasVars[ngas_local - 1].G0_parameter = NULL; ChimesGasVars[ngas_local - 1].H2_dissocJ = NULL;
 #endif
 
+                if(ngas_local != numpart_local) {note_shadow_write(ngas_local - 1);}
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[ngas_local - 1] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && (ngas_local - 1) != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host((ngas_local - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
-                count_gaselim++; /* record that a BH was eliminated */
             }
             else
             {
-                if(P[i].Type == 5) {count_sink_elim++;} /* record elimination if BH */
+                if(i != numpart_local - 1) {note_shadow_write(i);}
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[i] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && i != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
 
             numpart_local--;
             i--;
-            count_elim++;
         }
     if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
@@ -2242,7 +2868,20 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
      * point independently, so a collective here would be both wrong and a
      * deadlock risk. The consumer decides what to rebuild; nothing is freed from
      * here. */
-    if(identity_changed) {ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
+    if(identity_changed) {
+        if(!shadow_overflow && host_walk_shadow_is_populated()) {
+            host_walk_shadow_update_after_rearrange(shadow_touched.data(), (int)shadow_touched.size(), NumPart);
+        } else {
+            host_walk_shadow_invalidate();
+        }
+        ghost_exchange_supply_identity_changed("rearrange_particle_sequence");
+        gpu_sidx_notify_owned_changed();
+        gpu_leaf_mirror_note_slots_moved();
+        mg_note_gas_slots_changed();
+    } else if(shadow_overflow) {
+        /* A failed GPU swap can have written slots before reporting failure. */
+        host_walk_shadow_invalidate();
+    }
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
@@ -2258,8 +2897,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        the case where the spawn reservoir was over threshold but nothing was actually spawned.  The
        reduced count is what is tested, so every rank reaches the same decision and none of them is
        left walking a tree the others rebuilt. */
+    if(flag && !repair_walk_links) {mode_b_host_tree_invalidate(false);}
+    if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
-    wakeup_sidecar_invalidate();   /* particle indices compacted/reordered → rebuild WakeupDirty from P[] next scan */
+    wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
+    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {
+        const bool device_only_append = append_ordered_on_device && gpu_scanned_dead && count_elim == 0;
+        gpu_particles_arena_prefetch_after_rearrange(device_only_append);
+    }
 }
 
 

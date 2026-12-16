@@ -31,6 +31,8 @@
  * has kernel.h on its include list (runner / _gpu.cc / _loop.cc / .cc all do).
  * Same pattern as sinks/sink_feed_loop.h. */
 #include "../mesh/neighbor_loop_runner.h"
+#include "../core/wakeup_sidecar.h"
+#include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 
 /* No KOKKOS_INLINE_FUNCTION fallback here — Kokkos_Core.hpp is included
@@ -125,8 +127,9 @@ struct ThermalFBActiveState {
 /* DeviceContext extension: UVM-resident per-active host-fill array.
  * Trivially copyable; runner captures by value into device lambdas. */
 struct ThermalFBDeviceContext : NeighborLoopDeviceContextBase {
+    GxMotionTargetSet shadow_targets;
     const ThermalFBLocalIn *per_active_local;   /* UVM, [num_active]; nullptr when num_active==0 */
-    unsigned char          *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView   wakeup_dirty;       /* 2-level + queue wakeup dirty sidecar (global UVM) */
 };
 
 /* ============================================================================
@@ -147,7 +150,9 @@ static void thermal_fb_pair_kernel(
     struct particle_data& Pj,
     struct gas_cell_data& Cj,
     double r2,
-    unsigned char* wakeup_dirty_slot,
+    const WakeupDirtyDeviceView& wakeup_dirty,
+    int neighbor_idx,
+    const GxMotionTargetSet *shadow_targets,
     ThermalFBOut& out)
 {
     if (Pj.Type != 0) return;
@@ -211,6 +216,7 @@ static void thermal_fb_pair_kernel(
     /* j-side atomic writes. */
 
     Kokkos::atomic_add(&Pj.Mass, (MyDouble)dM);
+    if(shadow_targets) {gx_motion_target_mark(*shadow_targets, neighbor_idx);}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     Kokkos::atomic_add(&Cj.MassTrue, (MyDouble)dM);
 #endif
@@ -231,7 +237,7 @@ static void thermal_fb_pair_kernel(
      * generation cascade that would otherwise emerge once shell-by-shell
      * pair-body wakeup-checks discover the stale-low MaxSignalVel. */
     Kokkos::atomic_max(&Pj.wakeup, wakeup_flag_from_timebin(local.TimeBin));
-    if (wakeup_dirty_slot) { *wakeup_dirty_slot = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
+    wakeup_sidecar_mark_device(wakeup_dirty, neighbor_idx);
 
 #ifdef METALS
     for (int k = 0; k < NUM_METAL_SPECIES; k++) {
@@ -308,7 +314,9 @@ struct ThermalFBSpec {
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;   /* nullptr for non-gas; gas-only mask should prevent */
-        unsigned char        *wakeup_dirty_slot; /* &WakeupDirty[j] */
+        WakeupDirtyDeviceView wakeup_dirty;
+        const GxMotionTargetSet *shadow_targets;
+        int                   neighbor_idx;
     };
 
     /* Aux — empty; thermalfb needs no host-only per-call state beyond what
@@ -395,7 +403,9 @@ struct ThermalFBSpec {
         n.neighbor_particle = &dctx.P[j];
         n.neighbor_cell     = (dctx.CellP != nullptr && dctx.P[j].Type == 0)
                               ? &dctx.CellP[j] : nullptr;
-        n.wakeup_dirty_slot = dctx.wakeup_dirty_base ? &dctx.wakeup_dirty_base[j] : nullptr;
+        n.wakeup_dirty      = dctx.wakeup_dirty;
+        n.shadow_targets    = dctx.shadow_targets.seen ? &dctx.shadow_targets : nullptr;
+        n.neighbor_idx      = j;
         return n;
     }
 
@@ -438,7 +448,7 @@ struct ThermalFBSpec {
         if (r2 >= h2) return;
 
         thermal_fb_pair_kernel(active.local, cs, Pj, Cj,
-                                r2, neighbor.wakeup_dirty_slot, accum);
+                                r2, neighbor.wakeup_dirty, neighbor.neighbor_idx, neighbor.shadow_targets, accum);
     }
 };
 

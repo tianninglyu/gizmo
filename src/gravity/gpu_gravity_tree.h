@@ -199,7 +199,9 @@ void gpu_gravity_tree_retire(void);
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);
+int gpu_gravity_tree_foreign_leaf_cap(void);
 int gpu_gravity_tree_valid(void);
+size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap);
 /* The mirror slot of tree node `no`, or -1 when the mirror has none.  The node index range
  * (MaxNodes + AllocatedForeignNodes) can be larger than the mirror, so every host write into
  * the mirror is bounded by the mirror's own capacity through this one test. */
@@ -360,6 +362,29 @@ int gpu_moment_refresh(int active_root_node);
  * follow the tree epoch: dropped when the tree is freed, regrown by the next
  * refresh. */
 void gpu_moment_refresh_release(void);
+
+/* Read-only view of the per-particle precomputed RT/sink/CR source inputs populated by
+ * gpu_moment_refresh() for the current build, reused directly by GPU LET packing without
+ * re-evaluating host physics callbacks or invalidating the GPU particles arena. */
+struct gpu_moment_refresh_precomputed_view_t {
+    int npart;
+    int valid;
+#ifdef RT_USE_GRAVTREE
+    const MyFloat *src_lum;             /* [npart * N_RT_FREQ_BINS] */
+#ifdef CHIMES_STELLAR_FLUXES
+    const double  *src_lum_G0;          /* [npart * CHIMES_LOCAL_UV_NBINS] */
+    const double  *src_lum_ion;         /* [npart * CHIMES_LOCAL_UV_NBINS] */
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    const MyFloat       *bh_lum;        /* [npart] */
+    const Vec3<MyFloat> *bh_angle;      /* [npart] */
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    const MyFloat *cr_inject;           /* [npart] */
+#endif
+};
+struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_precomputed_view(void);
 
 /* Bulk write SoA[k=0..n) back into Nodes[TreeNodeIndexBase+k] / Extnodes[TreeNodeIndexBase+k].
  * Invokes from gpu_moment_refresh(); declared here so unit-test scaffolding

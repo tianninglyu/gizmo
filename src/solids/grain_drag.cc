@@ -39,12 +39,32 @@
 #include "../declarations/gpu_numeric_macros.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
+#include "../system/gpu_particles_arena.h"
 
 
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
 
 #ifdef GRAIN_EVOLUTION
 #include "grain_evolution_functions.h"
+#endif
+
+#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST)
+KOKKOS_INLINE_FUNCTION
+static void cbe_dust_transfer_mass(double row[CBE_INTEGRATOR_NMOMENTS], double retained_fraction,
+                                   double condense_fraction, const double gas_velocity[3])
+{
+    const double dm=DMAX(0.0,row[0])*condense_fraction;
+    for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) row[m]*=retained_fraction;
+    row[0]+=dm;
+    for(int k=0;k<NUMDIMS;k++) cbe_basis_p_a(row,k,dm*gas_velocity[k]);
+    for(int a=0;a<NUMDIMS;a++) for(int b=a;b<NUMDIMS;b++)
+        cbe_basis_T_w(row,a,b,cbe_basis_T_r(row,a,b)+dm*gas_velocity[a]*gas_velocity[b]);
+#ifdef CBE_INTEGRATOR_HEATFLUX
+    double v2=0;
+    for(int k=0;k<NUMDIMS;k++) v2+=gas_velocity[k]*gas_velocity[k];
+    for(int k=0;k<NUMDIMS;k++) cbe_basis_q_w(row,k,cbe_basis_q_r(row,k)+dm*v2*gas_velocity[k]);
+#endif
+}
 #endif
 
 /* Per-particle grain drag kernel. Operates on compact arrays pp[idx].
@@ -79,6 +99,11 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 #endif
 #if defined(GRAIN_BACKREACTION)
     pp[idx].Grain_DeltaMomentum = {};
+#ifdef CBE_DUST_PHASE_TRANSFER
+    pp[idx].Grain_PhaseMass=0;
+    pp[idx].Grain_PhaseMomentum={};
+    pp[idx].Grain_PhaseKineticEnergy=0;
+#endif
 #if defined(CBE_INTEGRATOR_DUST)
     pp[idx].Grain_DeltaInternalEnergyDrag = 0;
 #endif
@@ -103,7 +128,7 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                                 && IS_DUST_GRAIN(pp[idx].Type);
     if(cbe_dust_source)
     {
-        const double mass_before_evolution = pp[idx].Mass;
+        const double dust_mass = pp[idx].Mass;
         double absolute[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
         double dust_momentum_before[3]={0,0,0};
         const double old_frame[3]={pp[idx].Vel[0],pp[idx].Vel[1],pp[idx].Vel[2]};
@@ -116,12 +141,12 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         }
         double gas_velocity[3]={pp[idx].Gas_Velocity[0],pp[idx].Gas_Velocity[1],pp[idx].Gas_Velocity[2]};
         double cbe_rms_slip_phys=0;
-        if(mass_before_evolution>0) {
+        if(dust_mass>0) {
             double trT=0;
             for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) trT+=cbe_basis_T_r(absolute[b],k,k);
-            double slip2=trT/mass_before_evolution;
+            double slip2=trT/dust_mass;
             for(int k=0;k<NUMDIMS;k++) {
-                const double mean=dust_momentum_before[k]/mass_before_evolution;
+                const double mean=dust_momentum_before[k]/dust_mass;
                 slip2-=mean*mean;
                 const double dv=mean-gas_velocity[k]; slip2+=dv*dv;
             }
@@ -152,8 +177,32 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
             total_mass+=DMAX(absolute[b][0],0.0);
             for(int k=0;k<NUMDIMS;k++) dust_momentum_after[k]+=cbe_basis_p_r(absolute[b],k);
         }
+        double dust_momentum_final[3]={dust_momentum_after[0],dust_momentum_after[1],dust_momentum_after[2]};
+#ifdef CBE_DUST_PHASE_TRANSFER
+        if(dt>0 && total_mass>0) {
+            const double condensed=grain_evolution_local_step(idx,pp,dt,cbe_rms_slip_phys,true);
+            const double mass_delta=pp[idx].Mass-dust_mass;
+            if(mass_delta!=0 || condensed>0) {
+                const double retained=DMAX(0.0,1+(mass_delta-condensed)/total_mass);
+                double dtrace=0;
+                for(int k=0;k<NUMDIMS;k++) dust_momentum_final[k]=0;
+                for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+                    for(int k=0;k<NUMDIMS;k++) dtrace-=cbe_basis_T_r(absolute[b],k,k);
+                    cbe_dust_transfer_mass(absolute[b],retained,condensed/total_mass,gas_velocity);
+                    for(int k=0;k<NUMDIMS;k++) {
+                        dtrace+=cbe_basis_T_r(absolute[b],k,k);
+                        dust_momentum_final[k]+=cbe_basis_p_r(absolute[b],k);
+                    }
+                }
+                total_mass+=mass_delta;
+                pp[idx].Grain_PhaseMass=mass_delta;
+                pp[idx].Grain_PhaseKineticEnergy=0.5*dtrace/(All.cf_atime*All.cf_atime);
+                for(int k=0;k<NUMDIMS;k++) pp[idx].Grain_PhaseMomentum[k]=dust_momentum_final[k]-dust_momentum_after[k];
+            }
+        }
+#endif
         double new_frame[3]={old_frame[0],old_frame[1],old_frame[2]};
-        if(total_mass>0) for(int k=0;k<NUMDIMS;k++) new_frame[k]=dust_momentum_after[k]/total_mass;
+        if(total_mass>0) for(int k=0;k<NUMDIMS;k++) new_frame[k]=dust_momentum_final[k]/total_mass;
         for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
             double mass,p[3],T[3][3],Q[3];
             cbe_relative_row_to_absolute(absolute[b],zero_frame,&mass,p,T,Q);
@@ -162,41 +211,15 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                 pp[idx].CBE_basis_moments_pred[b][m]=pp[idx].CBE_basis_moments[b][m];
         }
         for(int k=0;k<3;k++) {
-            const double delta_p=dust_momentum_after[k]-dust_momentum_before[k];
-            pp[idx].dp[k]+=delta_p;
+            pp[idx].dp[k]+=dust_momentum_final[k]-dust_momentum_before[k];
 #ifdef GRAIN_BACKREACTION
-            pp[idx].Grain_DeltaMomentum[k]=delta_p;
+            pp[idx].Grain_DeltaMomentum[k]=dust_momentum_after[k]-dust_momentum_before[k];
 #endif
             pp[idx].Vel[k]=new_frame[k];
             pp[idx].CBE_VelPred[k]=new_frame[k];
         }
 #ifdef GRAIN_BACKREACTION
         pp[idx].Grain_DeltaInternalEnergyDrag=drag_heat;
-#endif
-#ifdef GRAIN_EVOLUTION
-        if(dt>0) grain_evolution_local_step(idx,pp,dt,cbe_rms_slip_phys,true);
-        if(mass_before_evolution>0 && pp[idx].Mass!=mass_before_evolution) {
-            const double scale=pp[idx].Mass/mass_before_evolution;
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
-                for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
-                    pp[idx].CBE_basis_moments[b][m]*=scale;
-                    pp[idx].CBE_basis_moments_pred[b][m]*=scale;
-                }
-        }
-#if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
-        if(mass_before_evolution>0) {
-            double dm_vol=0;
-            for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) dm_vol+=(double)pp[idx].Grain_DeltaVolatileMass[kv];
-            if(dm_vol!=0) {
-                const double vol_frac=dm_vol/mass_before_evolution;
-                for(int k=0;k<NUMDIMS;k++) {
-                    const double delta_p_evolution=vol_frac*dust_momentum_after[k];
-                    pp[idx].dp[k]+=delta_p_evolution;
-                    pp[idx].Grain_DeltaMomentum[k]+=delta_p_evolution;
-                }
-            }
-        }
-#endif
 #endif
         return;
     }
@@ -367,7 +390,20 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 }
 
 
-/* Dispatch function: tiny-N → OMP host path; large-N → GPU compact path.
+static int *g_grain_drag_map_buf = NULL;
+static size_t g_grain_drag_map_cap = 0;
+
+void grain_drag_gpu_buffers_release(void)
+{
+    if(g_grain_drag_map_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
+        g_grain_drag_map_buf = NULL;
+        g_grain_drag_map_cap = 0;
+    }
+}
+
+
+/* Dispatch function: tiny-N → OMP host path; large-N → GPU in-place or tiled staged path.
  * Caller (apply_grain_dragforce) pre-filters active_indices to GRAIN_PTYPES only,
  * so num_active here is the true active grain count. */
 void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *CellP_host,
@@ -386,90 +422,152 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-        for(int a = 0; a < num_active; a++)
+        for(int a = 0; a < num_active; a++) {
             grain_drag_kernel(active_indices[a], P_host, CellP_host);
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+            if(P_host == P) {host_walk_shadow_update_particle(active_indices[a]);}
+#endif
+        }
         return;
     }
 
-    /* Large-N GPU path: compact gather → kernel → scatter. */
+    /* Large-N GPU path: grain_drag_kernel never reads CellP (every gas property
+       it needs was interpolated onto the grain in the density loop), so no gas
+       cell staging buffer is needed. */
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    const size_t grain_stage_bytes = (size_t) num_active * (sizeof(struct particle_data)
-                                                            + sizeof(struct gas_cell_data));
-    struct particle_data *compact_P = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(struct particle_data), NULL);
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(struct gas_cell_data), NULL);
-    if(!compact_P || !compact_Cell) {
-        if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
-        if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+    const int in_place = (P_host == P && gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
+
+    if(in_place) {
+        if((size_t) num_active > g_grain_drag_map_cap) {
+            Kokkos::fence();
+            if(g_grain_drag_map_buf) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
+                g_grain_drag_map_buf = NULL;
+                g_grain_drag_map_cap = 0;
+            }
+            size_t want_cap = (size_t) num_active;
+            int *nb = (int *) gizmo_gpu_alloc_shared(want_cap * sizeof(int), NULL);
+            if(nb) {
+                g_grain_drag_map_buf = nb;
+                g_grain_drag_map_cap = want_cap;
+            }
+        }
+        if(!g_grain_drag_map_buf) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "grain drag: could not stage index map for %d grains (%.1f MB); no drag is applied",
+                     num_active, (double) ((size_t) num_active * sizeof(int)) / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        memcpy(g_grain_drag_map_buf, active_indices, (size_t) num_active * sizeof(int));
+
+        PRINT_STATUS("  grain drag (GPU in-place): %d active grains", num_active);
+
+        struct particle_data *kp = P_host;
+        const int *kmap = g_grain_drag_map_buf;
+        gizmo_gpu_kernel_launch("grain_drag", num_active, KOKKOS_LAMBDA(int jslot) {
+            grain_drag_kernel(kmap[jslot], kp, nullptr);
+        });
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+        host_walk_shadow_update_indices(active_indices, num_active);
+#endif
+        gpu_particles_arena_invalidate();
+        return;
+    }
+
+    static const int GPU_GRAIN_STAGED_BATCH_SIZE = 131072;
+    const int batch_cap = (num_active < GPU_GRAIN_STAGED_BATCH_SIZE) ? num_active : GPU_GRAIN_STAGED_BATCH_SIZE;
+    const size_t grain_stage_bytes = (size_t) batch_cap * sizeof(struct particle_data);
+    struct particle_data *compact_P = (struct particle_data *) gizmo_gpu_alloc_shared(grain_stage_bytes, NULL);
+    if(!compact_P) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "grain drag: could not stage %d grains (%.1f MB); no drag is applied",
-                 num_active, (double) grain_stage_bytes / (1024.0 * 1024.0));
+                 batch_cap, (double) grain_stage_bytes / (1024.0 * 1024.0));
         gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    /* compact_Cell is zeroed and stays zeroed: caller guarantees active_indices are
-       all GRAIN_PTYPES (not gas), so no valid CellP entry exists for any of them, and
-       the kernel reads none -- every gas quantity it needs is interpolated onto the
-       grain itself in the density loop. */
-    memset(compact_Cell, 0, num_active * sizeof(struct gas_cell_data));
-    for(int j = 0; j < num_active; j++)
-        compact_P[j] = P_host[active_indices[j]];
 
-    PRINT_STATUS("  grain drag (GPU): %d active grains", num_active);
+    PRINT_STATUS("  grain drag (GPU staged): %d active grains", num_active);
 
-    {
-        struct particle_data *kp = compact_P;
-        struct gas_cell_data *kc = compact_Cell;
-        gizmo_gpu_kernel_launch("grain_drag", num_active, KOKKOS_LAMBDA(int j) {
-            grain_drag_kernel(j, kp, kc);
-        });
-    }
+    for(int batch_start = 0; batch_start < num_active; batch_start += GPU_GRAIN_STAGED_BATCH_SIZE) {
+        int batch_n = num_active - batch_start;
+        if(batch_n > GPU_GRAIN_STAGED_BATCH_SIZE) batch_n = GPU_GRAIN_STAGED_BATCH_SIZE;
 
-    /* Scatter back only the fields grain_drag_kernel writes. */
-    for(int j = 0; j < num_active; j++) {
-        int ii = active_indices[j];
-        P_host[ii].GravAccel = compact_P[j].GravAccel;
-        P_host[ii].Grain_AccelTimeMin = compact_P[j].Grain_AccelTimeMin;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
+        for(int j = 0; j < batch_n; j++)
+            compact_P[j] = P_host[active_indices[batch_start + j]];
+
+        {
+            struct particle_data *kp = compact_P;
+            gizmo_gpu_kernel_launch("grain_drag", batch_n, KOKKOS_LAMBDA(int j) {
+                grain_drag_kernel(j, kp, nullptr);
+            }, batch_start);
+        }
+
+        /* Scatter back only the fields grain_drag_kernel writes. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, batch_n))
+#endif
+        for(int j = 0; j < batch_n; j++) {
+            int ii = active_indices[batch_start + j];
+            P_host[ii].GravAccel = compact_P[j].GravAccel;
+            P_host[ii].Grain_AccelTimeMin = compact_P[j].Grain_AccelTimeMin;
 #if defined(SINK_PARTICLES) && defined(GRAIN_FLUID)
-        P_host[ii].SwallowID = compact_P[j].SwallowID;
+            P_host[ii].SwallowID = compact_P[j].SwallowID;
 #ifdef SINGLE_STAR_SINK_DYNAMICS
-        P_host[ii].SwallowTime = compact_P[j].SwallowTime;
+            P_host[ii].SwallowTime = compact_P[j].SwallowTime;
 #endif
 #endif
 #if defined(GRAIN_BACKREACTION)
-        P_host[ii].Grain_DeltaMomentum = compact_P[j].Grain_DeltaMomentum;
+            P_host[ii].Grain_DeltaMomentum = compact_P[j].Grain_DeltaMomentum;
+#ifdef CBE_DUST_PHASE_TRANSFER
+            P_host[ii].Grain_PhaseMass = compact_P[j].Grain_PhaseMass;
+            P_host[ii].Grain_PhaseMomentum = compact_P[j].Grain_PhaseMomentum;
+            P_host[ii].Grain_PhaseKineticEnergy = compact_P[j].Grain_PhaseKineticEnergy;
+#endif
 #if defined(CBE_INTEGRATOR_DUST)
-        P_host[ii].Grain_DeltaInternalEnergyDrag = compact_P[j].Grain_DeltaInternalEnergyDrag;
+            P_host[ii].Grain_DeltaInternalEnergyDrag = compact_P[j].Grain_DeltaInternalEnergyDrag;
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
-        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P_host[ii].Type) && IS_DUST_GRAIN(P_host[ii].Type)) {
-            P_host[ii].Vel = compact_P[j].Vel;
-            P_host[ii].dp = compact_P[j].dp;
-            for(int k=0;k<3;k++) P_host[ii].CBE_VelPred[k]=compact_P[j].CBE_VelPred[k];
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
-                for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
-                    P_host[ii].CBE_basis_moments[b][m]=compact_P[j].CBE_basis_moments[b][m];
-                    P_host[ii].CBE_basis_moments_pred[b][m]=compact_P[j].CBE_basis_moments_pred[b][m];
-                    P_host[ii].CBE_basis_moments_dt[b][m]=compact_P[j].CBE_basis_moments_dt[b][m];
-                }
-        }
+            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P_host[ii].Type) && IS_DUST_GRAIN(P_host[ii].Type)) {
+                P_host[ii].Vel = compact_P[j].Vel;
+                P_host[ii].dp = compact_P[j].dp;
+                for(int k=0;k<3;k++) P_host[ii].CBE_VelPred[k]=compact_P[j].CBE_VelPred[k];
+                for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
+                    for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
+                        P_host[ii].CBE_basis_moments[b][m]=compact_P[j].CBE_basis_moments[b][m];
+                        P_host[ii].CBE_basis_moments_pred[b][m]=compact_P[j].CBE_basis_moments_pred[b][m];
+                        P_host[ii].CBE_basis_moments_dt[b][m]=compact_P[j].CBE_basis_moments_dt[b][m];
+                    }
+            }
 #endif
 #ifdef GRAIN_EVOLUTION
-        P_host[ii].Mass       = compact_P[j].Mass;
-        P_host[ii].Grain_Size = compact_P[j].Grain_Size;
+            P_host[ii].Mass       = compact_P[j].Mass;
+            P_host[ii].Grain_Size = compact_P[j].Grain_Size;
 #if (GRAIN_EVOLUTION & (32|64))
 #ifdef GRAIN_BACKREACTION
-        P_host[ii].dp = compact_P[j].dp;
+            P_host[ii].dp = compact_P[j].dp;
 #endif
-        for(int s = 0; s < GRAIN_NUM_SPECIES; s++) { P_host[ii].Composition[s] = compact_P[j].Composition[s]; }
-        for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) { P_host[ii].Grain_DeltaVolatileMass[kv] = compact_P[j].Grain_DeltaVolatileMass[kv]; }
-        P_host[ii].Grain_DeltaInternalEnergyHeating = compact_P[j].Grain_DeltaInternalEnergyHeating;
+            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) { P_host[ii].Composition[s] = compact_P[j].Composition[s]; }
+            for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) { P_host[ii].Grain_DeltaVolatileMass[kv] = compact_P[j].Grain_DeltaVolatileMass[kv]; }
+            P_host[ii].Grain_DeltaInternalEnergyHeating = compact_P[j].Grain_DeltaInternalEnergyHeating;
 #endif
 #endif
+#if defined(GRAIN_EVOLUTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH) && \
+    (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)))
+            if(P_host == P) {host_walk_shadow_update_particle(ii);}
+#endif
+        }
     }
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);
+    if(P_host == P) { gpu_particles_arena_invalidate(); }
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
 }
 
@@ -527,23 +625,18 @@ void cbe_dust_gas_drag(void)
             evol.grain_size=(P[i].Grain_Size>0)?P[i].Grain_Size:All.Grain_Size_Min;
             for(int s=0;s<GRAIN_NUM_SPECIES;s++) evol.composition[s]=P[i].Composition[s];
         }
-        if(dust_mass_delta<0) {
-            const double scale=evol.dust_mass/cbe_mass;
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) CellP[i].CBE_basis_moments[b][m]*=scale;
-        } else if(dust_mass_delta>0) {
-            double vg2=0; for(int k=0;k<NUMDIMS;k++) vg2+=gas_velocity[k]*gas_velocity[k];
-            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
-                const double dm=dust_mass_delta*DMAX(CellP[i].CBE_basis_moments[b][0],0.0)/cbe_mass;
-                CellP[i].CBE_basis_moments[b][0]+=dm;
-                for(int k=0;k<NUMDIMS;k++) cbe_basis_p_a(CellP[i].CBE_basis_moments[b],k,dm*gas_velocity[k]);
-                for(int a=0;a<NUMDIMS;a++) for(int c=a;c<NUMDIMS;c++)
-                    cbe_basis_T_w(CellP[i].CBE_basis_moments[b],a,c,cbe_basis_T_r(CellP[i].CBE_basis_moments[b],a,c)+dm*gas_velocity[a]*gas_velocity[c]);
-#ifdef CBE_INTEGRATOR_HEATFLUX
-                for(int k=0;k<NUMDIMS;k++) cbe_basis_q_w(CellP[i].CBE_basis_moments[b],k,cbe_basis_q_r(CellP[i].CBE_basis_moments[b],k)+dm*gas_velocity[k]*vg2);
-#endif
-            }
+        double condensed=0;
+        bool phase_changed=dust_mass_delta!=0;
+#if (GRAIN_EVOLUTION & (32|64))
+        if(gas_mass_new>0) for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) {
+            condensed+=DMAX(0.0,evol.dust_mass_delta[kv]);
+            phase_changed|=evol.dust_mass_delta[kv]!=0;
         }
-        if(dust_mass_delta!=0) {
+#endif
+        if(phase_changed) {
+            const double retained=DMAX(0.0,1+(dust_mass_delta-condensed)/cbe_mass);
+            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
+                cbe_dust_transfer_mass(CellP[i].CBE_basis_moments[b],retained,condensed/cbe_mass,gas_velocity);
             double dust_p_after[3]={0,0,0},dust_trT_after=0;
             for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++) {
                 dust_p_after[k]+=cbe_basis_p_r(CellP[i].CBE_basis_moments[b],k);
@@ -563,6 +656,7 @@ void cbe_dust_gas_drag(void)
                 double kinetic=0; for(int k=0;k<NUMDIMS;k++) kinetic+=0.5*gas_velocity[k]*gas_velocity[k]/(All.cf_atime*All.cf_atime);
                 P[i].Mass=CellP[i].Mass=gas_mass_new;
                 P[i].Vel={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+                host_walk_shadow_update_particle(i);
                 CellP[i].VelPred={gas_velocity[0],gas_velocity[1],gas_velocity[2]};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[i].MassTrue-=dust_mass_delta;
@@ -599,6 +693,9 @@ void cbe_dust_gas_drag(void)
             CellP[i].VelPred[k]+=dv;
             P[i].dp[k]+=impulse[k];
         }
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        host_walk_shadow_update_particle(i);
+#endif
         if(heating!=0 && isfinite(heating)) {
             const double du=heating/P[i].Mass;
             CellP[i].InternalEnergy+=du;
@@ -615,6 +712,7 @@ void cbe_dust_gas_drag(void)
 
 #else /* stubs */
 
+void grain_drag_gpu_buffers_release(void) {}
 void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, int *, int) {}
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
 void cbe_dust_gas_drag(void) {}

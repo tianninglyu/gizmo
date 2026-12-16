@@ -5,10 +5,13 @@
 #include <math.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <atomic>
 #include <vector>
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
+#include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
@@ -45,7 +48,7 @@ extern "C" int  gizmo_cpu_log_consume_force_print(void);
  * The diagnostic is COPIED into owned static storage (callers may pass stack
  * buffers), so there is no lifetime requirement on the caller's reason string.
  * -------------------------------------------------------------------------- */
-static int  ControlledStop_LocalCode  = 0;
+static std::atomic<int> ControlledStop_LocalCode{0};
 static int  ControlledStop_GlobalCode = 0;
 /* Owned static storage for the first-set local diagnostic. We COPY here rather
  * than store the caller's pointer: callers may pass stack buffers, so a stored
@@ -64,11 +67,11 @@ void gizmo_request_controlled_stop(int code, const char *reason,
 #pragma omp critical(gizmo_controlled_stop_request)
 #endif
     if(ControlledStop_LocalCode == 0) {
-        ControlledStop_LocalCode = code;
         snprintf(ControlledStop_LocalDiag, MAX_PATH_BUFFERSIZE_TOUSE,
                  "%s (%s()/%s/line %d)",
                  reason ? reason : "(no reason given)",
                  func ? func : "(?)", file ? file : "(?)", line);
+        ControlledStop_LocalCode = code;
         /* Printed here by the requesting rank: the drain reports only rank 0's own reason. */
         printf("Controlled stop requested on task %d (code=%d): %s\n", ThisTask, code, ControlledStop_LocalDiag);
         fflush(stdout);
@@ -92,6 +95,29 @@ const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_Lo
  * gizmo_kokkos_finalize() + MPI_Finalize() shutdown. */
 int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return gizmo_controlled_stop_code(); }
 
+/* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
+ * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
+[[noreturn]] void gizmo_clean_exit(int status)
+{
+    mg_free_kept_amg_hierarchy(0);
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
+    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
+    {
+        status = 1;
+    }
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    exit(status);
+}
+
 /* Graceful drain at an existing collective phase
  * boundary (no MPI_Abort). Call ONLY on the unconditional all-rank path -- in place of, or
  * immediately after, an existing MPI_Barrier / collective -- so every rank
@@ -114,9 +140,7 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
-    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    MPI_Finalize();
-    exit(1);                  /* small fixed nonzero; full code/reason printed above */
+    gizmo_clean_exit(1);      /* small fixed nonzero; full code/reason printed above */
 }
 
 /* The reviewed last-resort termination (formerly gizmo_emergency_hold_reviewed,
@@ -423,7 +447,13 @@ void run(void)
              * compact_xyzh from P[].Pos — both require all-particles-at-time1.
              * Force a full eager drift before either decomp variant fires.
              * In eager mode this is a no-op (g_last_full_drift_Ti cache hit). */
-            gizmo_full_drift_to(All.Ti_Current);
+            {
+                const double t_drift_start = my_second();
+                const double child0_drift = CPU_ChildCharged;
+                gizmo_full_drift_to(All.Ti_Current);
+                cpu_charge_child(CPU_DRIFT,
+                                 cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
+            }
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -450,7 +480,13 @@ void run(void)
              * rebuilt tree be marked current for device-side gravity consumers, which otherwise
              * fall back to the host.  Domain steps do their own full drift before decomposing, and
              * get their active list from reconstruct_timebins(), so neither call belongs above. */
-            gizmo_full_drift_to(All.Ti_Current);
+            {
+                const double t_drift_start = my_second();
+                const double child0_drift = CPU_ChildCharged;
+                gizmo_full_drift_to(All.Ti_Current);
+                cpu_charge_child(CPU_DRIFT,
+                                 cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
+            }
             make_list_of_active_particles();
             gravity_clear_pending_motion_bounds();
             reconstructed_tree = 1;
@@ -688,7 +724,7 @@ void calculate_non_standard_physics(void)
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             spawn_sink_wind_feedback();
-            rearrange_particle_sequence();
+            rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
 #endif
@@ -745,8 +781,10 @@ void calculate_non_standard_physics(void)
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
+#endif
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
@@ -754,9 +792,17 @@ void calculate_non_standard_physics(void)
        Restore the original code-units value before each sub-step so the CGS conversion isn't applied twice. */
     {
 #ifndef COOLING_OPERATOR_SPLIT
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type == 0 && P[idx].Mass > 0)
-                CellP[idx].Dt_Transport_Subcycle_Saved = CellP[idx].DtInternalEnergy;
+        {
+            const int n_act_cool = (int)ActiveParticleList.size();
+            const int *act_cool = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
+#endif
+            for(int _a = 0; _a < n_act_cool; _a++) {
+                const int idx = act_cool[_a];
+                if(P[idx].Type == 0 && P[idx].Mass > 0)
+                    CellP[idx].Dt_Transport_Subcycle_Saved = CellP[idx].DtInternalEnergy;
+            }
         }
 #endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)
@@ -764,9 +810,17 @@ void calculate_non_standard_physics(void)
 #endif
         cooling_parent_routine();
 #ifndef COOLING_OPERATOR_SPLIT
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type == 0 && P[idx].Mass > 0)
-                CellP[idx].DtInternalEnergy = CellP[idx].Dt_Transport_Subcycle_Saved;
+        {
+            const int n_act_cool = (int)ActiveParticleList.size();
+            const int *act_cool = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_cool))
+#endif
+            for(int _a = 0; _a < n_act_cool; _a++) {
+                const int idx = act_cool[_a];
+                if(P[idx].Type == 0 && P[idx].Mass > 0)
+                    CellP[idx].DtInternalEnergy = CellP[idx].Dt_Transport_Subcycle_Saved;
+            }
         }
 #endif
     }
@@ -775,11 +829,12 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
-    /* Free the subcycle topology built by transport_subcycle_prepare_topology()
-       above (active list + shared CSR + gas ghost pool). */
-    gizmo_sym_neighbor_list_free();
-    ghost_exchange_cleanup();
+    transport_subcycle_finish_topology();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
@@ -963,7 +1018,9 @@ void find_next_sync_point_and_drift(void)
     else {All.Time = All.TimeBegin + All.Ti_Current * All.Timebase_interval;}
 
   set_cosmo_factors_for_current_time();
-  gizmo_gpu_sync_all();
+  /* Every GPU dispatch refreshes All lazily via GIZMO_GPU_ENSURE_ALL_FRESH(), and
+   * All.TimeStep / NumForcesSinceLastTreeBuild / HighestActiveTimeBin are updated
+   * immediately below, so an eager gizmo_gpu_sync_all() here would only add fences. */
 #ifdef BOX_SHEARING
     calc_shearing_box_pos_offset();
 #endif
@@ -1042,7 +1099,41 @@ void find_next_sync_point_and_drift(void)
 
 void make_list_of_active_particles(void)
 {
+    static std::vector<int> s_cand;
+    static std::vector<unsigned char> s_keep;
     ActiveParticleList.clear();
+    long long n_cand_est = 0;
+    for(int n = 0; n < TIMEBINS; n++) {
+        if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
+    }
+    const bool coherent_small = gizmo_gpu_memory_is_host_coherent() && n_cand_est < 32768;
+    if(gpu_domain_takes(n_cand_est) && !coherent_small)
+    {
+        bool ok = true;
+        try {
+            if(s_cand.capacity() < (size_t)n_cand_est) {s_cand.reserve((size_t)n_cand_est);}
+            s_cand.clear();
+            for(int n = 0; n < TIMEBINS; n++)
+            {
+                if(TimeBinActive[n])
+                {
+                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {s_cand.push_back(i);}
+                }
+            }
+            s_keep.resize(s_cand.size());
+        } catch(const std::bad_alloc &) {
+            ok = false;
+        }
+        if(ok && gpu_domain_filter_positive_mass(s_cand.data(), (int) s_cand.size(), s_keep.data()))
+        {
+            ActiveParticleList.reserve(s_cand.size());
+            for(size_t k = 0; k < s_cand.size(); k++)
+            {
+                if(s_keep[k]) {ActiveParticleList.push_back(s_cand[k]);}
+            }
+            return;
+        }
+    }
     for(int n = 0; n < TIMEBINS; n++)
     {
         if(TimeBinActive[n])

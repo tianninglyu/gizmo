@@ -14,6 +14,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../sidm/dm_fluid_functions.h"   /* EOS-only; cooling chain lives in dm_cooling_functions.h, owned by cooling.cc */
 #include "../mesh/kernel.h"
 
@@ -60,7 +61,7 @@
 /* Pre-include cosmic_ray_functions.h with inline semantics so #pragma once
    prevents re-inclusion in the non-inline block below (avoids duplicate symbols
    with cosmic_ray_utilities.o which also provides non-inline versions). */
-#ifdef COSMIC_RAY_FLUID
+#if defined(COSMIC_RAY_FLUID) || defined(MHD_NON_IDEAL)
 #include "cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8))
@@ -68,6 +69,11 @@
 #endif
 #ifdef MHD_NON_IDEAL
 #include "../solids/grain_charge_functions.h"
+/* rt_functions.h normally includes eos_functions.h. Defer that include so
+   this TU still owns the out-of-line EOS symbols below. */
+#define EOS_FUNCTIONS_HOST_OWNER_TU
+#include "../radiation/rt_functions.h"
+#undef EOS_FUNCTIONS_HOST_OWNER_TU
 #endif
 /* Function bodies now in _functions.h headers (single source of truth).
    Define KOKKOS_INLINE_FUNCTION as empty so functions are non-inline here,
@@ -127,196 +133,41 @@ void refresh_eos_and_project(int i, int state_copies)
 }
 
 
-/* subroutine to calculate the conductivities and assign the various non-ideal MHD coefficients (Ohmic, Hall, Ambipolar). can modify or expand chemistry or assumptions about grains herein. */
-void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
-{
-#ifdef MHD_NON_IDEAL
-#ifdef COOLING // only try to get self-consistent resistivities after the first timestep, when we have calculated the self-consistent ionization state - on the first timestep default to 0 (=ideal MHD)
-    if(All.Time <= All.TimeBegin) {cell[i].Eta_MHD_OhmicResistivity_Coeff = cell[i].Eta_MHD_HallEffect_Coeff = cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = 0; return;} // =0 on the first timestep, since we don't know the ionization yet
-#endif
-    /* calculations below follow Wardle 2007 and Keith & Wardle 2014, for the equation sets */
-    double mean_molecular_weight = 2.38; // molecular H2, +He with solar mass fractions and metals
-    double a_grain_micron = 0.1, f_dustgas = 0.01; // effective size of grains that matter at these densities
-    double m_ion = 24.3; // Mg dominates ions in dense gas [where this is relevant]; this is ion mass in units of proton mass
-    double zeta_cr = Get_CosmicRayIonizationRate_cgs(i, pp, cell); // cosmic ray ionization rate (fixed as constant for non-CR runs)
-#ifdef COOLING
-    mean_molecular_weight = cell[i].MeanMolecularWeight; /* the composition the cooling solve determined, rather than a local estimate from Ne */
-#endif
-#ifdef METALS
-    f_dustgas = 0.5 * pp[i].Metallicity[0] * return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // appropriate dust-to-metals ratio
-#endif
-    double temperature = cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred); // composition from the cooling solve, rather than the local estimate above
-    // now everything should be fully-determined (given the inputs above and the known properties of the gas) //
-    double m_neutral = mean_molecular_weight; // in units of the proton mass
-    double ag01 = a_grain_micron/0.1, m_grain = 7.51e9 * ag01*ag01*ag01; // grain mass [internal density =3 g/cm^3]
-    double rho = cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_CGS, n_eff = rho / PROTONMASS_CGS; // density in cgs
-    // calculate ionization fraction in dense gas; use rate coefficients k to estimate grain charge
-    double k0 = 1.95e-4 * ag01*ag01 * sqrt(temperature); // prefactor for rate coefficient for electron-grain collisions
-    double ngr_ngas = (m_neutral/m_grain) * f_dustgas; // number of grains per neutral
-    double psi_prefac = 167.1 / (ag01 * temperature); // e*e/(a_grain*k_boltzmann*T): Z_grain = psi/psi_prefac where psi is constant determines charge
-    double y = sqrt(m_ion*PROTONMASS_CGS/ELECTRONMASS_CGS);
-#ifdef COOLING
-    double mu_eff=2.38, x_elec=DMAX(1.e-18, cell[i].Ne*HYDROGEN_MASSFRAC*mu_eff);
-    double n_elec_input = x_elec * n_eff / mu_eff; // electron density from ionization state
-#else
-    double n_elec_input = 0.0;
-#endif
-    double Z_grain = grain_charge_equilibrium_simple(a_grain_micron, n_eff, temperature, n_elec_input, ngr_ngas, zeta_cr, m_ion);
-    double psi = Z_grain * psi_prefac; // recover psi from Z for collision-rate derivations below
-    double k_e = k0 * exp(psi); // e-grain collision rate coefficient
-    double k_i = k0 * sqrt(ELECTRONMASS_CGS / (m_ion*PROTONMASS_CGS)) * (1 - psi); // i-grain collision rate coefficient
-    double n_elec, n_ion;
-#ifdef COOLING
-    n_elec = n_elec_input;
-    n_ion = n_elec * y * exp(psi) / (1. - psi);
-#else
-    n_elec = zeta_cr / (ngr_ngas * k_e + MIN_REAL_NUMBER);
-    n_ion  = zeta_cr / (ngr_ngas * k_i + MIN_REAL_NUMBER);
-#endif
-    // now define more variables we will need below //
-    double gizmo2gauss = UNIT_B_IN_GAUSS; // convert to B-field to gauss (units)
-    double B_Gauss = cell[i].Bfield().norm_sq(); // get magnitude of B //
-    if(B_Gauss<=0) {B_Gauss=0;} else {B_Gauss = sqrt(B_Gauss) * All.cf_a2inv * gizmo2gauss;} // B-field magnitude in Gauss
-    double xe = n_elec / n_eff;
-    double xi = n_ion / n_eff;
-    double xg = ngr_ngas;
-    // get collision rates/cross sections for different species //
-    double nu_g = 7.90e-6 * ag01*ag01 * sqrt(temperature/m_neutral) / (m_neutral+m_grain); // Pinto & Galli 2008
-    double nu_ei = 51.*xe*pow(temperature,-1.5); // Pandey & Wardle 2008 (e-ion)
-    double nu_e = nu_ei + 6.21e-9*pow(temperature/100.,0.65)/m_neutral; // Pinto & Galli 2008 for latter (e-neutral)
-    double nu_ie = ((ELECTRONMASS_CGS*xe)/(m_ion*PROTONMASS_CGS*xi))*nu_ei; // Pandey & Wardle 2008 for former (e-ion)
-    double nu_i = nu_ie + 1.57e-9/(m_neutral+m_ion); // Pandey & Wardle 2008 for former (e-ion), Pinto & Galli 2008 for latter (i-neutral)
-    // use the cross sections to determine the hall parameters and conductivities //
-    double beta_prefac = ELECTRONCHARGE_CGS * B_Gauss / (PROTONMASS_CGS * C_LIGHT_CGS * n_eff);
-    double beta_i = beta_prefac / (m_ion * nu_i); // standard beta factors (Hall parameters)
-    double beta_e = beta_prefac / (ELECTRONMASS_CGS/PROTONMASS_CGS * nu_e);
-    double beta_g = beta_prefac / (m_grain * nu_g) * fabs(Z_grain);
-    double be_inv = 1/(1 + beta_e*beta_e), bi_inv = 1/(1 + beta_i*beta_i), bg_inv = 1/(1 + beta_g*beta_g);
-    double sigma_O = xe*beta_e + xi*beta_i + xg*fabs(Z_grain)*beta_g; // ohmic conductivity
-    double sigma_H = -xe*be_inv + xi*bi_inv + xg*Z_grain*bg_inv; // hall conductivity
-    double sigma_P = xe*beta_e*be_inv + xi*beta_i*bi_inv + xg*fabs(Z_grain)*beta_g*bg_inv; // pedersen conductivity
-    double sign_Zgrain = Z_grain/fabs(Z_grain); if(Z_grain==0) {sign_Zgrain=0;}
-    double sigma_A2 = (xe*beta_e*be_inv)*(xi*beta_i*bi_inv)*pow(beta_i+beta_e,2) +
-    (xe*beta_e*be_inv)*(xg*fabs(Z_grain)*beta_g*bg_inv)*pow(sign_Zgrain*beta_g+beta_e,2) +
-    (xi*beta_i*bi_inv)*(xg*fabs(Z_grain)*beta_g*bg_inv)*pow(sign_Zgrain*beta_g-beta_i,2); // alternative formulation which is automatically positive-definite
-    // now we can finally calculate the diffusivities //
-    double eta_prefac = B_Gauss * C_LIGHT_CGS / (4 * M_PI * ELECTRONCHARGE_CGS * n_eff );
-    double eta_O = eta_prefac / sigma_O;
-    double sigma_perp2 = sigma_H*sigma_H + sigma_P*sigma_P;
-    double eta_H = eta_prefac * sigma_H / sigma_perp2;
-    double eta_A = eta_prefac * (sigma_A2)/(sigma_O*sigma_perp2);
-    eta_O = fabs(eta_O); eta_A = fabs(eta_A); // these depend on the absolute values and should be written as such, so eta is always positive [not true for eta_h]
-    // convert units to code units
-    double x_neutral = DMAX(0., 1-m_ion*xi); // neutral fraction of mass
-    double units_cgs_to_code = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS); // convert coefficients (L^2/t) to code units [physical]
-    double eta_ohmic = eta_O*units_cgs_to_code, eta_hall = eta_H*units_cgs_to_code, eta_ad = x_neutral * eta_A*units_cgs_to_code;
-#ifdef MHD_NON_IDEAL_CORRECTIONTERMS /* account for unphysical or not internally self-consistent drift/slip speeds (PFH+Squire 24; arXiv:2405.06026) */
-    double gradbmag2=0,gradbmag=0,btmp=0,L_B=MAX_REAL_NUMBER;
-    gradbmag2 = cell[i].Gradients.B.frobenius_norm_sq(); // need to get magnitude of B gradient for below
-    if(gradbmag2>0) {gradbmag=sqrt(gradbmag2)*(All.cf_a2inv/All.cf_atime)*gizmo2gauss; L_B=(B_Gauss/gradbmag)*UNIT_LENGTH_IN_CGS;} // L_B is gradient length in cgs
-    double xi_AbsZi_eff = (xe*beta_e + (xi+1.e-25)*beta_i + xg*fabs(Z_grain)*beta_g) / (beta_e + beta_i + beta_g); // weighted mean xi_qi to use
-    double psi_n = (xe/(1.+beta_e) + xi/(1.+beta_i) + xg*fabs(Z_grain)/(1.+beta_g)) / (xe+xi+xg*fabs(Z_grain) + 1.e-20); // coupling parameter for weight of neutrals in effective speed
-    if(xe+xi+xg < 1.e-20) {psi_n = 1.;}
-    double m_carrier_weighted = PROTONMASS_CGS * (xe*ELECTRONMASS_CGS/PROTONMASS_CGS + xi*m_ion + xg*fabs(Z_grain)*m_grain + psi_n*m_neutral); // effective weight of the dragged carriers for speeds below
-    double vT_crit = sqrt( BOLTZMANN_CGS*temperature * (xe + xi + xg*fabs(Z_grain) + psi_n) / m_carrier_weighted ); // salient thermal speed for superthermal drift
-    double vA_crit = B_Gauss / sqrt(4.*M_PI*m_carrier_weighted*n_eff); // effective Alfven speed to compare as well
-    double vT_an = DMIN(vT_crit, vA_crit); // speed for anomalous term to kick on
-    double vdrift_mag = ((B_Gauss / L_B) * C_LIGHT_CGS) / (4.*M_PI*ELECTRONCHARGE_CGS * n_eff * xi_AbsZi_eff); // drift magnitude in CGS
-    double vslip_mag_over_vT = (eta_A/L_B) / vT_crit; // vslip_perp over vT_crit in CGS
-    double one_plus_vslip2_veff2 = 0.5 + sqrt(0.25 + vslip_mag_over_vT*vslip_mag_over_vT); // 'effective' vslip, accounting for full nonlinear terms
-    eta_ohmic *= sqrt(one_plus_vslip2_veff2 + vdrift_mag*vdrift_mag/(vT_crit*vT_crit)); // epstein-type correction for superthermal drift or slip - here rescaling of Ohmic for drift+slip
-    eta_ad /= sqrt(one_plus_vslip2_veff2); // epstein-type correction for superthermal drift or slip - here rescaling of AD for slip
-    double eta_an = (eta_prefac * units_cgs_to_code / xi_AbsZi_eff) * sqrt(1. + 4.*M_PI*C_LIGHT_CGS*C_LIGHT_CGS*ELECTRONMASS_CGS*n_eff*xe/(B_Gauss*B_Gauss)); // anomalous resistivity, set to max of either gyro frequency or electron plasma frequency (dust plasma frequency should be lower unless in dusty plasma regime, where behavior is much more complicated)
-    if(eta_an < fabs(eta_hall)+fabs(eta_ad)) {eta_an = fabs(eta_hall)+fabs(eta_ad);} // anomalous term should always be largest frequency
-    eta_an *= sqrt(1. + (vdrift_mag*vdrift_mag)/(vT_an*vT_an)); // epstein-type correction for the anomalous term itself
-    if(vdrift_mag > vT_an/40.) {eta_ohmic += eta_an * exp(-vT_an/vdrift_mag);} // factor to represent boosted ohmic to diffuse when exceed critical limit
-    double eta_max_corr = 1.e24 * units_cgs_to_code; // limit maximum value to the diffusivity
-    if(eta_ohmic > eta_max_corr) {double fcorr=eta_max_corr/eta_ohmic; eta_ohmic*=fcorr; eta_hall*=fcorr; eta_ad*=fcorr;} // rescale so relative magnitude is preserved
-#endif
-    double etamag = fabs(eta_ohmic) + fabs(eta_hall) + fabs(eta_ad); // maximum (total) magnitude of the non-ideal terms
-    double etamax = 1.e24 * units_cgs_to_code; // cap coefficients -- this is problem specific but for disks and related problems, can safely assume this cap
-    double etacor = 1.; if(etamag > etamax) {etacor = etamax/etamag;} // suppression factor
-    eta_ohmic *= etacor; eta_hall *= etacor; eta_ad *= etacor; // applied
-
-    cell[i].Eta_MHD_OhmicResistivity_Coeff = eta_ohmic;     /*!< Ohmic resistivity coefficient [physical units of L^2/t] */
-    cell[i].Eta_MHD_HallEffect_Coeff = eta_hall;            /*!< Hall effect coefficient [physical units of L^2/t] */
-    cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad;      /*!< Hall effect coefficient [physical units of L^2/t] */
-#endif
-}
-
-
 /* subroutine to calculate and assign the Spitzer-Braginskii conduction and viscosity coefficients, with appropriate limiters for high-beta plasmas, saturated behaviors, and optional practical numerical limiters when in extreme regimes */
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(CONDUCTION) || defined(VISCOSITY)
-    
+    double ion_frac = 1.0, cs = 0.0, cs_therm = 0.0;
 #if (defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII))
-    double ion_frac, beta_i; int k; k=0; ion_frac=1; beta_i=1.e20; double rho=cell[i].Density*All.cf_a3inv, u_int=cell[i].InternalEnergyPred;
 #if defined(COOLING) /* get the ionized fraction. NOTE we CANNOT call 'ThermalProperties' or functions like 'Get_Ionized_Fraction' here in gradients.c, as we have not done self-shielding steps yet and most modules will yield unphysical answers! */
-    ion_frac = cell[i].Ne / (1. + 2.*yhelium(i, pp)); /* quick estimator. this is actually what we need for conduction since its the free electrons conducting, and we want number relative to fully-ionized gas */
+    ion_frac = cell[i].Ne / (1. + 2. * yhelium(i, pp));
 #endif
-    double vf_lim,cs,cs_therm; cs=cell[i].effective_soundspeed(); cs_therm=cell[i].thermal_soundspeed(); vf_lim = cs;
+    cs = cell[i].effective_soundspeed();
+    cs_therm = cell[i].thermal_soundspeed();
+#endif
+    const Vec3<double> vel_pred = cell[i].VelPred;
+    Vec3<double> bfield_val{};
 #ifdef MAGNETIC
-    Vec3<double> bhat = cell[i].Bfield(); double bmag=0,double_dot_dv=0;
-    bmag=bhat.norm_sq(); if(bmag>0) {bmag = sqrt(bmag); bhat/=bmag;}
-    beta_i = bmag*bmag  * All.cf_a3inv / (All.cf_atime * rho * cs_therm * cs_therm);
-    vf_lim *= DMIN(1.e4 , sqrt(1.+beta_i));
+    bfield_val = cell[i].Bfield();
 #endif
+    Vec3<MyDouble> grad_u_val{};
+#ifdef DOGRAD_INTERNAL_ENERGY
+    grad_u_val = cell[i].Gradients.InternalEnergy;
 #endif
-    
+    double kappa_c = 0.0, eta_v = 0.0, zeta_v = 0.0;
+    compute_conduction_and_viscosity_coeffs_impl(
+        cell[i].Density, cell[i].InternalEnergyPred, ion_frac, cs, cs_therm,
+        pp[i].Get_Particle_Size(), vel_pred, bfield_val, grad_u_val, cell[i].Gradients.Velocity,
+        &kappa_c, &eta_v, &zeta_v);
 #ifdef CONDUCTION
-    cell[i].Kappa_Conduction = All.ConductionCoeff;
-#ifdef CONDUCTION_SPITZER
-    /* calculate the thermal conductivities: use the Spitzer formula */
-    cell[i].Kappa_Conduction *= ion_frac * pow(u_int, 2.5);
-    /* account for saturation (when the mean free path of electrons is large): estimate whether we're in that limit with the gradients */
-    double electron_free_path = All.ElectronFreePathFactor * u_int * u_int / rho;
-    double du_conduction=0; for(k=0;k<3;k++) {du_conduction += cell[i].Gradients.InternalEnergy[k] * cell[i].Gradients.InternalEnergy[k];}
-    double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
-    /* also the Whistler instability limits the heat flux at high-beta; Komarov et al., arXiv:1711.11462 (2017) */
-    cell[i].Kappa_Conduction /= (1 + (4.2 + 1./(3.*DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length); /* should be in physical units. beta_i=0 (no field) with a flat internal energy would otherwise give inf*0 */
-#ifdef DIFFUSION_OPTIMIZERS
-    cell[i].Kappa_Conduction = DMIN(cell[i].Kappa_Conduction , 42.85 * rho * vf_lim * DMIN(20.*pp[i].Get_Particle_Size()*All.cf_atime , temp_scale_length));
+    cell[i].Kappa_Conduction = kappa_c;
 #endif
-#endif
-#endif
-    
 #ifdef VISCOSITY
-    cell[i].Eta_ShearViscosity = All.ShearViscosityCoeff; cell[i].Zeta_BulkViscosity = All.BulkViscosityCoeff;
-#ifdef VISCOSITY_BRAGINSKII
-    /* calculate the viscosity coefficients: use the Braginskii shear tensor formulation expanded to first order */
-    cell[i].Eta_ShearViscosity *= ion_frac * pow(u_int, 2.5); cell[i].Zeta_BulkViscosity = 0;
-    /* again need to account for possible saturation (when the mean free path of ions is large): estimate whether we're in that limit with the gradients */
-    double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho; double dv_magnitude=0, v_magnitude=1.0e-33; /* seeded nonzero: an IC exactly at rest leaves both
-        sums zero and the ratio below is 0/0, which makes the velocity scale length NaN and poisons the timestep */
-    /* need an estimate of the internal energy gradient scale length, which we get by d(P/rho) = P/rho * (dP/P - drho/rho) */
-    for(k=0;k<3;k++) {int k1;
-        for(k1=0;k1<3;k1++) {
-            dv_magnitude += cell[i].Gradients.Velocity[k][k1]*cell[i].Gradients.Velocity[k][k1];
-#ifdef MAGNETIC
-            double_dot_dv += cell[i].Gradients.Velocity[k][k1] * bhat[k]*bhat[k1] * All.cf_a2inv; // physical units
+    cell[i].Eta_ShearViscosity = eta_v;
+    cell[i].Zeta_BulkViscosity = zeta_v;
 #endif
-        }
-        v_magnitude += cell[i].VelPred[k]*cell[i].VelPred[k];
-    }
-    double vel_scale_length = sqrt( v_magnitude / dv_magnitude ) * All.cf_atime;
-    /* also limit to saturation magnitude ~ signal_speed / lambda_MFP^2 */
-    cell[i].Eta_ShearViscosity /= (1 + 4.2 * ion_free_path / vel_scale_length); /* should be in physical units */
-#ifdef MAGNETIC
-    // following Jono Squire's notes, the mirror and firehose instabilities limit pressure anisotropies [which scale as the viscous term inside the gradient: nu_braginskii*(bhat.bhat:grad.v)] to >-2*P_magnetic and <1*P_magnetic
-    double P_effective_visc = cell[i].Eta_ShearViscosity * double_dot_dv;
-    double P_magnetic = 0.5 * (bmag*All.cf_a2inv) * (bmag*All.cf_a2inv);
-    if(P_effective_visc < -2.*P_magnetic) {cell[i].Eta_ShearViscosity = 2.*P_magnetic / fabs(double_dot_dv);}
-    if(P_effective_visc > P_magnetic) {cell[i].Eta_ShearViscosity = P_magnetic / fabs(double_dot_dv);}
-#endif
-#ifdef DIFFUSION_OPTIMIZERS
-    double eta_sat = rho * vf_lim * ion_free_path / (1 + 4.2 * ion_free_path / vel_scale_length); /* a dynamic viscosity (density x speed x length): rho v lambda when collisional, rho v L / 4.2 when saturated */
-    if(eta_sat <= 0) {cell[i].Eta_ShearViscosity=0;}
-    if(cell[i].Eta_ShearViscosity>0) {cell[i].Eta_ShearViscosity = 1. / (1./cell[i].Eta_ShearViscosity + 1./eta_sat);} // again, all physical units //
-#endif
-#endif
-#endif
-    
+#else
+    (void)i; (void)pp; (void)cell;
 #endif
 }
 
@@ -324,6 +175,35 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#ifndef TURB_DIFF_DYNAMIC
+    double td_diff = 0.0;
+#ifdef CONDUCTION
+    double kappa_c = cell[i].Kappa_Conduction;
+    double *kappa_ptr = &kappa_c;
+#else
+    double *kappa_ptr = NULL;
+#endif
+#ifdef VISCOSITY
+    double eta_v = cell[i].Eta_ShearViscosity;
+    double zeta_v = cell[i].Zeta_BulkViscosity;
+    double *eta_ptr = &eta_v;
+    double *zeta_ptr = &zeta_v;
+#else
+    double *eta_ptr = NULL;
+    double *zeta_ptr = NULL;
+#endif
+    const Vec3<double> vel_pred = cell[i].VelPred;
+    compute_turb_diff_coeffs_impl(cell[i].Density, pp[i].Get_Particle_Size(), vel_pred,
+                                  cell[i].Gradients.Velocity, &td_diff, kappa_ptr, eta_ptr, zeta_ptr);
+    cell[i].TD_DiffCoeff = td_diff;
+#ifdef TURB_DIFF_ENERGY
+    cell[i].Kappa_Conduction = kappa_c;
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    cell[i].Eta_ShearViscosity = eta_v;
+    cell[i].Zeta_BulkViscosity = zeta_v;
+#endif
+#else
     /* estimate local turbulent diffusion coefficient from velocity gradients using Smagorinsky mixing model:
      we do this after slope-limiting to prevent the estimated velocity gradients from being unphysically large */
     double h_turb = pp[i].Get_Particle_Size() * All.cf_atime; // physical
@@ -350,7 +230,6 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
         // slope-limit and convert to physical units //
         double shearfac_max = 0.5 * sqrt(cell[i].VelPred[0]*cell[i].VelPred[0]+cell[i].VelPred[1]*cell[i].VelPred[1]+cell[i].VelPred[2]*cell[i].VelPred[2]) / h_turb;
         shear_factor = DMIN(shear_factor , shearfac_max * All.cf_atime) * All.cf_a2inv; // physical
-#ifdef TURB_DIFF_DYNAMIC
         int u, v; double trace = 0;
         shearfac_max = 0.5 * sqrt(cell[i].Velocity_bar[0] * cell[i].Velocity_bar[0] + cell[i].Velocity_bar[1] * cell[i].Velocity_bar[1]+cell[i].Velocity_bar[2] * cell[i].Velocity_bar[2]) * All.cf_atime / h_turb;
         for (u = 0; u < 3; u++) {
@@ -365,7 +244,6 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
             for (v = 0; v < 3; v++) {cell[i].MagShear_bar += cell[i].VelShear_bar[u][v] * cell[i].VelShear_bar[u][v];}}
         cell[i].MagShear = sqrt(2.0) * shear_factor / All.cf_a2inv; // Don't want this physical
         cell[i].MagShear_bar = DMIN(sqrt(2.0 * cell[i].MagShear_bar), shearfac_max); turb_prefactor /= 0.25;
-#endif
         // ok, combine to get the diffusion coefficient //
         cell[i].TD_DiffCoeff = turb_prefactor * shear_factor; // physical
     } else {
@@ -384,6 +262,7 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
     cell[i].Eta_ShearViscosity += All.ShearViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
     cell[i].Zeta_BulkViscosity += All.BulkViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
 #endif
+#endif /* !TURB_DIFF_DYNAMIC */
 }
 #endif
 
@@ -416,8 +295,62 @@ void eos_limits_record_host(int composition_type, int counter, int energy_index,
 void eos_limits_count_cell_updates(void)
 {
     if(!EosLimitsHost) {return;}
+    const int n_active = (int)ActiveParticleList.size();
     unsigned long long n_by_slot[EOS_LIMIT_SLOTS] = {0};
-    for(int k = 0; k < (int)ActiveParticleList.size(); k++) {int i = ActiveParticleList[k]; if(P[i].Type == 0 && P[i].Mass > 0) {n_by_slot[eos_limit_slot_of(CellP[i].CompositionType)]++;}}
+    if(gizmo_particle_storage_is_device_resident() && gizmo_gpu_is_host_backend() == 0 && n_active >= 4096) {
+        int *d_act = (int *)gizmo_gpu_alloc_device((size_t)n_active * sizeof(int), "eos_limit_active");
+        unsigned long long *d_counts = (unsigned long long *)gizmo_gpu_alloc_device((size_t)EOS_LIMIT_SLOTS * sizeof(unsigned long long), "eos_limit_counts");
+        if(d_act && d_counts) {
+            try {
+                Kokkos::DefaultExecutionSpace exec;
+                using DInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using DCount = Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using HInt = Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                DInt act(d_act, (size_t)n_active); DCount counts(d_counts, (size_t)EOS_LIMIT_SLOTS);
+                Kokkos::deep_copy(exec, act, HInt(ActiveParticleList.data(), (size_t)n_active));
+                Kokkos::deep_copy(exec, counts, 0ULL);
+                struct particle_data *kp = P; struct gas_cell_data *kc = CellP;
+                const int ntot = NumPart; const int ngas = All.MaxPartGas;
+                const int n_teams = DMIN((n_active + 255) / 256, 256);
+                Kokkos::TeamPolicy<> policy(exec, n_teams, Kokkos::AUTO);
+                policy.set_scratch_size(0, Kokkos::PerTeam((size_t)EOS_LIMIT_SLOTS * sizeof(unsigned long long)));
+                Kokkos::parallel_for("eos_limit_cell_updates", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    Kokkos::View<unsigned long long *, Kokkos::DefaultExecutionSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> local(team.team_scratch(0), EOS_LIMIT_SLOTS);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, EOS_LIMIT_SLOTS), [&](const int s) { local(s) = 0; });
+                    team.team_barrier();
+                    const int league_rank = team.league_rank();
+                    const int league_size = team.league_size();
+                    const int k_beg = (int)(((long long)n_active * league_rank) / league_size);
+                    const int k_end = (int)(((long long)n_active * (league_rank + 1)) / league_size);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, k_beg, k_end), [&](const int k) {
+                        const int i = act(k);
+                        if(i >= 0 && i < ntot && i < ngas && kp[i].Type == 0 && kp[i].Mass > 0) {
+                            Kokkos::atomic_inc(&local(eos_limit_slot_of(kc[i].CompositionType)));
+                        }
+                    });
+                    team.team_barrier();
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, EOS_LIMIT_SLOTS), [&](const int s) {
+                        if(local(s) > 0) { Kokkos::atomic_add(&counts(s), local(s)); }
+                    });
+                });
+                exec.fence("eos_limit_cell_updates_fence");
+                Kokkos::View<unsigned long long *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> host_counts(n_by_slot, EOS_LIMIT_SLOTS);
+                Kokkos::deep_copy(host_counts, counts);
+                gizmo_gpu_free_device(d_act); gizmo_gpu_free_device(d_counts);
+                for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {EosLimitsHost->slot[s].count[EOS_LIMIT_CELL_UPDATES] += n_by_slot[s];}
+                return;
+            } catch(...) {}
+        }
+        if(d_act) {gizmo_gpu_free_device(d_act);} if(d_counts) {gizmo_gpu_free_device(d_counts);}
+    }
+#pragma omp parallel if(n_active >= 2048)
+    {
+        unsigned long long local_slot[EOS_LIMIT_SLOTS] = {0};
+#pragma omp for
+        for(int k = 0; k < n_active; k++) {int i = ActiveParticleList[k]; if(P[i].Type == 0 && P[i].Mass > 0) {local_slot[eos_limit_slot_of(CellP[i].CompositionType)]++;}}
+#pragma omp critical(eos_limits_cell_updates)
+        for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {n_by_slot[s] += local_slot[s];}
+    }
     for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {EosLimitsHost->slot[s].count[EOS_LIMIT_CELL_UPDATES] += n_by_slot[s];}
 }
 

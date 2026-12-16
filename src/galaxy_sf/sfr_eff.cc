@@ -17,6 +17,7 @@ static constexpr uint64_t NEW_SINK_SPIN_RNG_SALT = gizmo_loop_rng_salt("new_sink
 static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_seed_mass"); /* also drawn under this name in fof.cc */
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
+#include "../mesh/mode_b_local_walker.h"
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
 #include "stellar_evolution_functions.h"
 #undef GRAVTREE_SOURCE_HOST_OWNER_TU
@@ -471,6 +472,7 @@ void star_formation_parent_routine(void)
 #endif
                         P[i].Sink_Mdot = 0;
                         P[i].DensityAroundParticle = CellP[i].Density;
+                        host_walk_shadow_update_particle(i);
                     } else {
 #endif /* closes ifdef(SINK_SEED_FROM_LOCALGAS) */
 
@@ -690,7 +692,7 @@ void star_formation_parent_routine(void)
         SfEvalResult res{};
         res.flag = 1;
         res.sm = prev_sm;
-        CellP[idx].Sfr = 0;
+        if(CellP[idx].Sfr != 0) {CellP[idx].Sfr = 0;}
         res.dtime = get_particle_timestep_in_physical(idx, P);
 
         if(CellP[idx].Density * All.cf_a3inv >= All.PhysDensThresh) {res.flag = 0;}
@@ -721,15 +723,27 @@ void star_formation_parent_routine(void)
         return res;
     };
 
+    int *gpu_sf_cands = NULL;
+    int gpu_sf_ncands = 0;
+    const int *sf_list_data = ActiveParticleList.data();
+    size_t sf_list_size = ActiveParticleList.size();
+#if !defined(GALSF_SUBGRID_WINDS)
+    if(gizmo_gpu_sfr_filter_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), &gpu_sf_cands, &gpu_sf_ncands))
+    {
+        sf_list_data = gpu_sf_cands;
+        sf_list_size = (size_t) gpu_sf_ncands;
+    }
+#endif
+
 #if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)
-    const long n_act_sf = (long) ActiveParticleList.size();
+    const long n_act_sf = (long) sf_list_size;
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_sf))
     {
         struct SfCandidate { long order; int i; int n_gen; double mass_of_star; };
         std::vector<SfCandidate> cands;
         int cand_oom = 0;
         const int sf_chunk = gizmo_omp_particle_chunk(n_act_sf);
-        const int *act_data = ActiveParticleList.data();
+        const int *act_data = sf_list_data;
 
         #pragma omp parallel
         {
@@ -789,10 +803,10 @@ void star_formation_parent_routine(void)
 #endif
     {
         double sm_carry = 0.0;
-        const size_t n_act_ser = ActiveParticleList.size();
+        const size_t n_act_ser = sf_list_size;
         for(size_t k_ser = 0; k_ser < n_act_ser; k_ser++)
         {
-            const int i = ActiveParticleList[k_ser];
+            const int i = sf_list_data[k_ser];
             if((P[i].Type == 0) && (P[i].Mass > 0))
             {
                 const SfEvalResult res = evaluate_sf_particle(i, sm_carry);
@@ -829,6 +843,7 @@ void star_formation_parent_routine(void)
             }
         }
     }
+    free(gpu_sf_cands);
     
     
     
@@ -851,6 +866,8 @@ void star_formation_parent_routine(void)
         if(ThisTask==0) printf("SFR: spawned %lld stars, converted %lld gas particles into stars\n", tot_spawned, tot_converted);
         All.TotNumPart += tot_spawned;
         All.TotN_gas -= tot_converted;
+        /* The insertion and type-change hooks already refreshed existing slots. */
+        if(stars_spawned) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + stars_spawned);}
         NumPart += stars_spawned;
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
@@ -871,7 +888,7 @@ void star_formation_parent_routine(void)
             /* convert to solar masses per yr */
             rate_in_msunperyear = rate * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
             fprintf(FdSfr, "%.16g %g %g %g %g\n", All.Time, total_sm, totsfrrate, rate_in_msunperyear, total_sum_mass_stars);
-            fflush(FdSfr); // can flush it, because only occuring on domain-level steps anyways
+            if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdSfr);} /* avoid Lustre fflush on every tiny sub-step */
         } // thistask==0
     }
     cpu_charge(CPU_COOLINGSFR, measure_time());
@@ -972,6 +989,9 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
         if(norm>0) {norm=sqrt(norm);} else {dir = {0,0,1}; norm=1;}
         dir /= norm;
         {auto dv_kick = v * All.cf_atime * dir; P[i].Vel += dv_kick; P[i].dp += dv_kick * P[i].Mass;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_particle(i);
+#endif
         for(j = 0; j < 3; j++)
         {
             CellP[i].VelPred[j] += v * All.cf_atime * dir[j];

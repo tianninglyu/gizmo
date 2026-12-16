@@ -120,11 +120,13 @@ struct SinkEnv1DeviceContext : NeighborLoopDeviceContextBase {
  *     (GHOST_WRITEBACK_PARTICLE_MAX(Sink_Ngb_Flag) in the same bundle).
  * ========================================================================== */
 
+template<typename Particle, typename Cell>
 KOKKOS_INLINE_FUNCTION
 static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
                                   const SinkEnv1CallScalars& scalars,
-                                  struct particle_data& neighbor_particle,
-                                  const struct gas_cell_data* neighbor_cell,
+                                  const Particle& neighbor_particle,
+                                  const Cell* neighbor_cell,
+                                  struct particle_data *live_particle,
                                   struct sink_env_gpu_out& accum)
 {
     /* Self-skip / mass / type-5 filter. */
@@ -175,7 +177,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         {
             const double r_j = dP.norm();
             if(r_j < h_i && r_j < DMAX((double)neighbor_particle.KernelRadius, scalars.sink_radius_grav)) {
-                Kokkos::atomic_max(&neighbor_particle.Sink_Ngb_Flag, 1);
+                Kokkos::atomic_max(&live_particle->Sink_Ngb_Flag, 1);
             }
         }
 #endif
@@ -260,14 +262,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             vrel = (fabs(vrel_dot) / sqrt(bmag2)) / scalars.common.cf_atime;
         }
 #endif
-        struct gas_cell_data neighbor_cell_local;
-        if(neighbor_particle.Type == 0 && neighbor_cell) { neighbor_cell_local = *neighbor_cell; }
-        else { /* zero-init */
-            for(size_t b = 0; b < sizeof(neighbor_cell_local); b++) {
-                ((char*)&neighbor_cell_local)[b] = 0;
-            }
-        }
-        double vbound = sink_vesc_gpu(neighbor_particle, neighbor_cell_local, active.mass, dr_code, ags_h_i);
+        const struct gas_cell_data *kc_ptr = (neighbor_particle.Type == 0) ? neighbor_cell : nullptr;
+        double vbound = sink_vesc_gpu(neighbor_particle, kc_ptr, active.mass, dr_code, ags_h_i);
         if(vrel < vbound) {
             double local_sink_radius = scalars.sink_radius_grav;
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
@@ -277,10 +273,10 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             spec_mom = r2*vrel*vrel - spec_mom*spec_mom*scalars.common.cf_a2inv;
             if(spec_mom >= scalars.common.newton_G * (active.mass + (double)neighbor_particle.Mass) * local_sink_radius) { return; }
 #endif
-            if(sink_check_boundedness_gpu(neighbor_particle, neighbor_cell_local, vrel, vbound, dr_code, local_sink_radius) == 1) {
+            if(sink_check_boundedness_gpu(neighbor_particle, kc_ptr, vrel, vbound, dr_code, local_sink_radius) == 1) {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
                 const double tff_pair = sink_capture_freefall_time(neighbor_particle, dr_code, ags_h_i, (double)active.mass, scalars.sink_radius_grav);
-                Kokkos::atomic_min(&neighbor_particle.SwallowTime, (MyFloat)tff_pair);
+                Kokkos::atomic_min(&live_particle->SwallowTime, (MyFloat)tff_pair);
 #endif
                 if(neighbor_particle.SwallowID < active.claim_token) { accum.mass_to_swallow_edd += (MyFloat)neighbor_particle.Mass; }
             }
@@ -295,7 +291,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
  * NeighborData lifetime contract:
  *   neighbor.neighbor_particle MUST point into ctx.P (= P_gpu UVM array
  *     under Mode A; = P_host directly in Mode B walker).
- *   neighbor.neighbor_cell MUST be either nullptr OR point into ctx.CellP
+ *   neighbor.neighbor_cell is either nullptr or points into ctx.CellP
  *     (UVM under Mode A).
  *   Pointers are valid only for the duration of one pair_kernel call.
  *   DO NOT store; DO NOT cross arena scope.
@@ -308,6 +304,7 @@ struct SinkEnv1Spec {
 
     /* (1) Loop identity. Supplies the PHASE0_NLR `loop=` field. */
     static constexpr const char *loop_name = "sink_env1";
+    static constexpr int          modeb_omp_work_per_active = 64; /* symmetric all-types sink walks touch ~10^3-10^4 candidates/sink */
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: j-writes are atomic_min(SwallowTime) and atomic_max(Sink_Ngb_Flag) (order-invariant), no read-back; tiny-N usually below threshold */
     /* Legacy detector label preserved; differs from loop_name. Predates the
      * runner-template loop_name convention. Without this, the runner default
@@ -323,6 +320,10 @@ struct SinkEnv1Spec {
      * Restores legacy KernelRadius-for-all-types symmetric reach. */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL;
+    static constexpr bool                    mode_b_sym_step_cache_producer           = true;
+    static constexpr bool                    mode_b_sym_step_cache_topology_invariant = true;
+    static constexpr mode_b_radius_policy_t  mode_b_sym_step_cache_policy =
+        MODE_B_RADIUS_GAS_KERNEL | MODE_B_RADIUS_NONGAS_KERNEL | MODE_B_RADIUS_FORCE_SOFTENING;
 
     /* (3) Writeback policy. */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
@@ -338,9 +339,30 @@ struct SinkEnv1Spec {
     using AccumData     = struct sink_env_gpu_out;
     using DeviceContext = SinkEnv1DeviceContext;        /* file-scope struct above */
 
+#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+    /* Capture and disk estimators use the live gas and particle methods. The cached
+     * path covers the environment sums and flag writes with this compact input. */
+    struct ModeBCacheEntry {
+        Vec3<MyDouble> Pos, Vel;
+        MyDouble Mass;
+        MyFloat KernelRadius;
+        int Type;
+        struct Gas {
+            MyDouble InternalEnergy;
+#ifdef SINK_OUTPUT_MOREINFO
+            MyFloat Sfr;
+#endif
+        } gas;
+        bool has_gas;
+    };
+#endif
+
     struct NeighborData {
-        struct particle_data       *neighbor_particle;  /* non-const: pair body writes SwallowTime, Sink_Ngb_Flag */
-        const struct gas_cell_data *neighbor_cell;      /* nullptr for non-gas / when no CellP */
+        struct particle_data *neighbor_particle;   /* live j-side write target */
+        const struct gas_cell_data *neighbor_cell;
+#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+        const ModeBCacheEntry *cached = nullptr;
+#endif
     };
 
     /* (6) Per-active aux passed by caller through neighbor_loop_args::aux.
@@ -466,22 +488,61 @@ struct SinkEnv1Spec {
         return neighbor;
     }
 
-    /* The physics — forwards to the inline pair body above. */
+#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
     KOKKOS_INLINE_FUNCTION
-    static void pair_kernel(const ActiveData& active,
-                             const NeighborData& neighbor,
-                             AccumData& accum,
-                             NoScatter& /*scatter*/,
-                            const CallScalars& cs)
+    static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
     {
-        /* The list holds candidates, not only neighbours: the environment sums over the pairs
-           inside the symmetric kernel, r < max(h_i, h_j), with h_j this loop's reach. */
-        const struct particle_data &pj = *neighbor.neighbor_particle;
+        const auto& pj = ctx.P[j];
+        entry.Pos = pj.Pos;
+        entry.Vel = pj.Vel;
+        entry.Mass = pj.Mass;
+        entry.KernelRadius = pj.KernelRadius;
+        entry.Type = pj.Type;
+        entry.has_gas = ctx.CellP && pj.Type == 0;
+        if(entry.has_gas) {
+            entry.gas.InternalEnergy = ctx.CellP[j].InternalEnergy;
+#ifdef SINK_OUTPUT_MOREINFO
+            entry.gas.Sfr = ctx.CellP[j].Sfr;
+#endif
+        }
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData load_neighbor_cached(const DeviceContext& ctx, int j, const ModeBCacheEntry& entry)
+    {
+        return {&ctx.P[j], nullptr, &entry};
+    }
+#endif
+
+    template<typename Particle, typename Cell>
+    KOKKOS_INLINE_FUNCTION
+    static void evaluate_neighbor(const ActiveData& active, const Particle& pj, const Cell *cj,
+                                  struct particle_data *live_particle, AccumData& accum, const CallScalars& cs)
+    {
+        /* The configured policy selects KernelRadius for every type. */
         if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
                                          active.pos[2] - (double)pj.Pos[2], active.h_search,
-                                         nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
-        sink_env1_pair_kernel(active, cs, *neighbor.neighbor_particle,
-                              neighbor.neighbor_cell, accum);
+                                         nlr_symmetric_radius_from_fields(pj.Type, pj.KernelRadius, 0., 0., radius_policy),
+                                         NGB_SEARCH_SYMMETRIC)) {return;}
+        sink_env1_pair_kernel(active, cs, pj, cj, live_particle, accum);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static void pair_kernel(const ActiveData& active,
+                            const NeighborData& neighbor,
+                            AccumData& accum,
+                            NoScatter& /*scatter*/,
+                            const CallScalars& cs)
+    {
+#if !defined(SINK_GRAVCAPTURE_GAS) && (SINK_GRAVACCRETION != 8)
+        if(const auto *entry = neighbor.cached) {
+            evaluate_neighbor(active, *entry, entry->has_gas ? &entry->gas : nullptr,
+                              neighbor.neighbor_particle, accum, cs);
+            return;
+        }
+#endif
+        evaluate_neighbor(active, *neighbor.neighbor_particle, neighbor.neighbor_cell,
+                          neighbor.neighbor_particle, accum, cs);
     }
 
     /* (10) Host writebacks (post-dispatch). */

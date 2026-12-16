@@ -130,6 +130,7 @@ static double fac_magnetic_pressure;
 /* --------------------------------------------------------------------------------- */
 void hydro_final_operations_and_cleanup(void)
 {
+    if(!hydro_force_final_gpu()) {
 #ifdef _OPENMP
     const int final_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #pragma omp parallel for schedule(dynamic, final_chunk)
@@ -238,6 +239,9 @@ void hydro_final_operations_and_cleanup(void)
             CellP[i].DtB *= magnorm_closure;
 #endif
             CellP[i].DtInternalEnergy /= P[i].Mass;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+            CellP[i].DtInternalEnergy_FromConduction /= P[i].Mass;
+#endif
             /* ok, now: HydroAccel = dv/dt, DtInternalEnergy = du/dt (energy per unit mass) */
 #endif // GENERAL_RELATIVITY
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -245,7 +249,12 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
             /* zero out hydrodynamic PdV work terms if the particle is at the maximum smoothing, these will be incorrect */
-            if(P[i].KernelRadius >= 0.99*All.MaxKernelRadius) {CellP[i].DtInternalEnergy = 0;}
+            if(P[i].KernelRadius >= 0.99*All.MaxKernelRadius) {
+                CellP[i].DtInternalEnergy = 0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
+            }
 
             // need to explicitly include adiabatic correction from the hubble-flow (for drifting) here //
             if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].Gamma-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
@@ -361,39 +370,28 @@ void hydro_final_operations_and_cleanup(void)
                 (note this is important; otherwise build up CR 'traps' where the gas piles up and cools but is entirely supported by CRs in outer disks) */
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) // handled in separate solver if explicitly evolving the relevant wave families
             for(k=0;k<N_CR_PARTICLE_BINS;k++) {
-                double streamfac = fabs(CR_get_streaming_loss_rate_coefficient(i,k, P, CellP));
-                CellP[i].DtInternalEnergy += CellP[i].CosmicRayEnergyPred[k] * streamfac / P[i].Mass; // make sure to divide by mass here to get the correct units since DtInternalEnergy has been converted to specific energy units (while CR energies are absolute)
+                double raw_streamfac = CR_get_streaming_loss_rate_coefficient(i, k, P, CellP);
+                if(!isfinite(raw_streamfac)) {raw_streamfac = 0.;}
+                /* Only positive streaming losses heat gas; negative values represent CR reacceleration and must not also heat gas.
+                   Saturate the linear rate to match exponential CR depletion (-expm1(-rate*dt)/dt) so gas heating never exceeds Ecr. */
+                double streamfac = DMAX(0.0, raw_streamfac);
+                double heat_rate = streamfac;
+                if(dt > 0. && streamfac * dt > 1.e-6) {heat_rate = -expm1(-DMIN(streamfac * dt, 60.)) / dt;}
+                CellP[i].DtInternalEnergy += CellP[i].CosmicRayEnergyPred[k] * heat_rate / P[i].Mass; // make sure to divide by mass here to get the correct units since DtInternalEnergy has been converted to specific energy units (while CR energies are absolute)
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[i].DtCosmicRayEnergy[k] -= cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // in the multi-bin formalism, save this operation for the CR cooling ops since can involve bin-to-bin transfer of energy
+                double cr_loss_rate = cosmicrayfluid_rsol_corrfac(k) * streamfac;
+                if(dt > 0. && cr_loss_rate * dt > 1.e-6) {cr_loss_rate = -expm1(-DMIN(cr_loss_rate * dt, 60.)) / dt;}
+                CellP[i].DtCosmicRayEnergy[k] -= CellP[i].CosmicRayEnergyPred[k] * cr_loss_rate; // in the multi-bin formalism, save this operation for the CR cooling ops since can involve bin-to-bin transfer of energy
 #ifdef TRANSPORT_SUBCYCLE
-                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = -cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // the sub-steps recompute the transport part of DtCosmicRayEnergy and add this back
+                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = -CellP[i].CosmicRayEnergyPred[k] * cr_loss_rate; // the sub-steps recompute the transport part of DtCosmicRayEnergy and add this back
 #endif
 #endif
             }
 #endif
-#if defined(MAGNETIC) // only makes sense to include parallel correction below if all these terms enabled //
-            /* 'residual' term from parallel scattering of CRs being not-necessarily-in-equilibrium with a two-moment form of the equations */
-            double vA_eff=Get_Gas_ion_Alfven_speed_i(i, P, CellP), vol_i=CellP[i].Density*All.cf_a3inv/P[i].Mass, Bmag=0; Vec3<double> bhat = CellP[i].BPred; // define some useful variables
-            Bmag = bhat.norm_sq(); // get direction vector for B-field needed below
-            if(Bmag>0) {Bmag=sqrt(Bmag); bhat /= Bmag;} // make dimensionless
-            if(Bmag>0) {for(k=0;k<N_CR_PARTICLE_BINS;k++) {
-                int target_for_cr_betagamma = i; // if this = -1, use the gamma factor at the bin-center for evaluating this, if this = i, use the mean gamma of the bin, weighted by the CR energy -- won't give exactly the same result here
-                target_for_cr_betagamma = -1; // the correction terms depend on these being evaluated at their bin-centered locations
-                double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k, CellP);
-                double grad_P_dot_B=0, F_dot_B=0, e0_cr=CellP[i].CosmicRayEnergyPred[k]*vol_i, p0_cr=(GAMMA_COSMICRAY(k)-1.)*e0_cr, vA_k=vA_eff*return_CRbin_nuplusminus_asymmetry(i, k, CellP), beta_fac=return_CRbin_beta_factor(target_for_cr_betagamma,k,CellP);
-                Vec3<double> gradpcr = CellP[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv/All.cf_atime);
-                grad_P_dot_B = dot(bhat, gradpcr); F_dot_B = dot(bhat, CellP[i].CosmicRayFluxPred[k]) * vol_i;
-                if(F_dot_B < 0) {vA_k *= -1;} // needs to have appropriately-matched signage below //
-                double gamma_0=return_CRbin_gamma_factor(target_for_cr_betagamma,k,CellP), gamma_fac=gamma_0/(gamma_0-1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
-                if(beta_fac<0.1) {gamma_fac=2./(beta_fac*beta_fac) -0.5 - 0.125*beta_fac*beta_fac;} // avoid accidental nan
-                double scattering_term = 0; // ~1/kappa: zero while no diffusion coefficient exists yet (with CRFLUID_EVOLVE_SCATTERINGWAVES the wave solver sets it, and it has not run before the first force evaluation), i.e. the kappa->infinity limit
-                if(CellP[i].CosmicRayDiffusionCoeff[k] > 0) {scattering_term = (gamma_fac*(F_dot_B/cosmicrayfluid_rsol_corrfac(k)) - three_chi*vA_k*(gamma_fac*e0_cr + p0_cr))*(beta_fac*beta_fac)/(3.*CellP[i].CosmicRayDiffusionCoeff[k]);}
-                Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (CellP[i].Density*All.cf_a3inv); // physical units
-                fcorr += (1.-three_chi) * (gradpcr - bhat*grad_P_dot_B) / (CellP[i].Density*All.cf_a3inv); // physical units
-                CellP[i].HydroAccel += fcorr; // add correction term back into hydro acceleration terms -- need to check that don't end up with nasty terms for badly-initialized/limited scattering rates above
-            }}
+#if defined(MAGNETIC)
+            CellP[i].HydroAccel += CR_gas_pressure_force_correction(i, P, CellP);
 #endif
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             if((CellP[i].DtCREgyNewInjectionFromShocks <= 0) || (CellP[i].DtInternalEnergy <= 0) || (P[i].Mass <= 0)) {CellP[i].DtCREgyNewInjectionFromShocks = 0;} // should never be negative, thats an error from above, or a spurious shock detection if dtinternalenergy summed is negative - don't inject here (additional useful check over kernel)
             if(CellP[i].DtCREgyNewInjectionFromShocks > 0) { // do some checks and adjust the internal energy evolution to ensure total energy conservation now
                 double dtThermal = CellP[i].DtInternalEnergy * P[i].Mass; // correct back to total energy units
@@ -410,6 +408,9 @@ void hydro_final_operations_and_cleanup(void)
             {
                 CellP[i].HydroAccel = {};
                 CellP[i].DtInternalEnergy = 0; //CellP[i].dInternalEnergy = 0;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
                 double windspeed = sqrt(2 * All.WindEnergyFraction * All.FactorSN * All.EgySpecSN / (1 - All.FactorSN) / All.WindEfficiency) * All.Time;
                 windspeed *= fac_mu;
                 double rkern_c = pow(All.WindFreeTravelDensFac * All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv), (1. / 3.));
@@ -428,6 +429,9 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].GravWorkTerm = {};
 #endif
                 CellP[i].DtInternalEnergy = 0;//CellP[i].dInternalEnergy = 0;//manifest-indiv-timestep-debug//
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
+                CellP[i].DtInternalEnergy_FromConduction = 0;
+#endif
                 CellP[i].HydroAccel = {};
 #ifdef GENERAL_RELATIVITY
                 CellP[i].DtEnergy = 0; CellP[i].DtMomentum = {}; CellP[i].DtVolume = 0;
@@ -447,6 +451,7 @@ void hydro_final_operations_and_cleanup(void)
 
         } // closes P[i].Type==0 check and so closes loop over particles i
     } // for (loop over active particles) //
+    } // if (!hydro_force_final_gpu())
 
     
 #ifdef TURB_DRIVING
@@ -467,6 +472,8 @@ void hydro_force_initial_operations_preloop(void)
 #ifdef MAGNETIC
     fac_magnetic_pressure = 1. / All.cf_atime; // code_Bfield*code_Bfield * fac_magnetic_pressure = code_pressure -- use this to get alfven velocities, etc, as well as comoving units for magnetic integration //
 #endif
+
+    if(hydro_force_preloop_gpu()) {return;}
 
     /* need to zero out all numbers that can be set -EITHER- by an active particle in the domain, or by one of the neighbors we will get sent */
     int i;
@@ -500,15 +507,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
-            {   /* the face fluxes must see the evolved non-ideal field relaxed toward the current from THIS step's gradients, as the
-                   standard solver uses them: the drift predicted it with the previous step's gradients, which lags the non-ideal
-                   EMF one step behind the ideal one. Re-predict it from the kicked value over the second half-step with the fresh
-                   gradients -- the same update the second half-step kick then applies to the kicked value. */
-                integertime ti_step = P[i].integertime_step();
-                double dt_second_half = (ti_step - ti_step/2) * unit_integertime_in_physical(i, P);
-                CellP[i].NonIdealMHDFluxPred = CellP[i].NonIdealMHDFlux;
-                nonideal_mhd_flux_update_driftkick(i, dt_second_half, 1, P, CellP);
-            }
+            nonideal_mhd_predict_for_hydro_force(i, P, CellP);
 #endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
             CellP[i].ShockMachNumber = 0;
@@ -564,7 +563,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif // magnetic //
 #ifdef COSMIC_RAY_FLUID
             CellP[i].Face_DivVel_ForAdOps = 0;
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             CellP[i].DtCREgyNewInjectionFromShocks = 0;
 #endif
             for(k=0;k<N_CR_PARTICLE_BINS;k++)

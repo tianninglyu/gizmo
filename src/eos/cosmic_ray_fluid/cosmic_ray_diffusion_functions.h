@@ -249,7 +249,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
                     double thold_hll = DMAX(DMIN(fabs(sVi), fabs(sVj)), DMIN(fabs(sVi - sVj), DMAX(fabs(sVi), fabs(sVj))));
                     if(sign_c0 < 0) { thold_hll *= 0.001; }
                     // The symmetric HLL cap can exceed the donor's pressure-derived bin energy.
-                    // Limit the M1 term alone so that an empty donor sends no energy.
+                    // Cap the combined M1+direct face transfer so an empty donor sends no energy.
                     const double donor_energy = (cmag > 0.) ? sVj : sVi;
                     thold_hll = DMIN(thold_hll, DMAX(donor_energy, 0.));
                     if(fabs(cmag) > thold_hll) { cmag = (cmag > 0) ? thold_hll : -thold_hll; }
@@ -279,9 +279,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
         if(cr_flux_k != 0) {
             double CR_number_to_energy_ratio = 0;
             if(cr_flux_k > 0) {
-                CR_number_to_energy_ratio = CellP[j].Flux_Number_to_Energy_Correction_Factor[k_CRegy]
-                                          * CellP[j].CosmicRay_Number_in_Bin[k_CRegy]
-                                          / (CellP[j].CosmicRayEnergy[k_CRegy] + MIN_REAL_NUMBER);
+                CR_number_to_energy_ratio = CR_return_flux_number_to_energy_ratio(j, k_CRegy, CellP);
             } else {
                 CR_number_to_energy_ratio = local.CR_number_to_energy_ratio[k_CRegy];
             }
@@ -293,11 +291,11 @@ void cosmic_ray_diffusion_compute_pair_impl(
     if constexpr (!CachedMode) {
         out.Face_DivVel_ForAdOps += -(All.cf_a3inv / V_i) * Face_Area_Norm * (Riemann_S_M + face_area_dot_vel) / All.cf_a2inv;
 
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && ((CRFLUID_INJECTION_AT_SHOCKS) == 1)
         {
             double min_shockvel_for_accel = 100., min_machnum_for_accel = 5.;
             double min_machnum_for_pressurecrit = 1.3;
-            double saturation_fraction_for_craccel = (double)(CRFLUID_INJECTION_AT_SHOCKS);
+            constexpr double saturation_fraction_for_craccel = 0.1;
             double vdotf2_phys = face_vel_diff;
             double vdotr2_phys = kernel_vdotr2 / (kernel_r * All.cf_atime);
             if(All.ComovingIntegrationOn) { vdotr2_phys -= All.cf_hubble_a2 * kernel_r / All.cf_atime; }

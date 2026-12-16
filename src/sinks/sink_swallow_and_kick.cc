@@ -17,7 +17,9 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../mesh/neighbor_loop_runner.h"
@@ -194,7 +196,7 @@ void sink_swallow_and_kick_loop(void)
     /* engine: build active list */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!nlr_build_active_list(SinkSwkSpec::is_active,
+    if(!sink_build_active_list(SinkSwkSpec::is_active,
                                &active_list, &num_active,
                                "sinkswk_active_list")) {
         cpu_charge(CPU_SINK_FEEDSWK, measure_time());
@@ -234,11 +236,10 @@ void sink_swallow_and_kick_loop(void)
        and the node moments are deliberately not refreshed for them: a refresh is an all-node pass, and swallows happen on
        the smallest steps (see the moment-refresh note in gravtree.cc). */
 
-    int Ntot_gas = 0, Ntot_sink = 0, Ntot_star = 0, Ntot_dm = 0;
-    MPI_Reduce(&N_gas_sw,  &Ntot_gas,  1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_sink_sw, &Ntot_sink, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_star_sw, &Ntot_star, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&N_dm_sw,   &Ntot_dm,   1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int loc_sw[4] = {N_gas_sw, N_sink_sw, N_star_sw, N_dm_sw};
+    int tot_sw[4] = {0, 0, 0, 0};
+    MPI_Reduce(loc_sw, tot_sw, 4, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int Ntot_gas = tot_sw[0], Ntot_sink = tot_sw[1], Ntot_star = tot_sw[2], Ntot_dm = tot_sw[3];
     if(ThisTask == 0 && (Ntot_gas || Ntot_sink || Ntot_star || Ntot_dm)) {
         printf("Accretion done: swallowed %d gas, %d star, %d dm, and %d sink particles\n",
                Ntot_gas, Ntot_star, Ntot_dm, Ntot_sink);
@@ -284,15 +285,29 @@ void spawn_sink_wind_feedback(void)
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
     int n_particles_split = 0, MPI_n_particles_split;
     const size_t original_active_count = ActiveParticleList.size();
-    for (size_t active_index = 0; active_index < original_active_count; ++active_index)
+    int shadow_n = 0;
+    const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+    int *gpu_spawn_candidates = nullptr;
+    int n_gpu_spawn_candidates = 0;
+    const size_t gpu_spawn_min = walk_shadow ? 4096u : 512u;
+    const bool use_gpu_spawn_cands =
+        (original_active_count >= gpu_spawn_min && gizmo_particle_storage_is_device_resident() &&
+         gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
+                                           &gpu_spawn_candidates, &n_gpu_spawn_candidates));
+    if(use_gpu_spawn_cands) { walk_shadow = nullptr; }
+    const int *scan_list = use_gpu_spawn_cands ? gpu_spawn_candidates : ActiveParticleList.data();
+    const size_t scan_count = use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : original_active_count;
+    for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
-        const int i = ActiveParticleList[active_index];
-        long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
+        const int i = scan_list[active_index];
+        long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0;
+        const int ptype_i = (walk_shadow && i >= 0 && i < shadow_n) ? (int)walk_shadow[i].Type : (int)P[i].Type;
+        if(ptype_i == 5) {ptype_can_spawn = 1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-        if(P[i].Type == 4) {ptype_can_spawn = 1;}
+        if(ptype_i == 4) {ptype_can_spawn = 1;}
 #endif
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
-        if(is_particle_a_special_zoom_target(i)) {ptype_can_spawn = 1;}
+        if(!ptype_can_spawn && is_particle_a_special_zoom_target(i)) {ptype_can_spawn = 1;}
 #endif
         if((NumPart+n_particles_split+(int)(2.*(SINK_WIND_SPAWN+0.1)) < nmax) && (ptype_can_spawn==1)) // basic condition: particle is a 'spawner' (sink), and code can handle the event safely without crashing.
         {
@@ -316,6 +331,12 @@ void spawn_sink_wind_feedback(void)
                 double r2 = MAX_REAL_NUMBER;
                 const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
                 const int ng = N_gas;
+                int gpu_best_j = -1;
+                if(gizmo_gpu_find_nearest_gas(px, py, pz, ng, &gpu_best_j))
+                {
+                    dummy_gas_tag = gpu_best_j;
+                }
+                else
 #ifdef _OPENMP
                 if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
                 {
@@ -369,6 +390,7 @@ void spawn_sink_wind_feedback(void)
             }
         }
     }
+    if(gpu_spawn_candidates) {free(gpu_spawn_candidates); gpu_spawn_candidates = nullptr;}
     MPI_Allreduce(&n_particles_split, &MPI_n_particles_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(MPI_n_particles_split>0) {
 #ifdef MAINTAIN_TREE_IN_REARRANGE
@@ -382,6 +404,8 @@ void spawn_sink_wind_feedback(void)
     /* rearrange_particle_sequence -must- be called immediately after this routine! */
     All.TotNumPart += (long long)MPI_n_particles_split;
     All.TotN_gas   += (long long)MPI_n_particles_split;
+    /* The wind spawner refreshed the donor and tree insertion parents. */
+    if(n_particles_split) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + n_particles_split);}
     Gas_split       = n_particles_split;                    // specific to the local processor //
 }
 
@@ -634,6 +658,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
                 n_particles_split = SINGLE_STAR_FB_SNE_N_EJECTA; // we are going to spawn a bunch of low mass particles to take the last bit of mass away
                 printf("Spawning last SN ejecta of star %llu with %g mass and %d particles \n",(unsigned long long) P[i].ID,total_mass_in_winds,n_particles_split);
                 P[i].Mass = DMAX(0, m_relic); // set mass to zero so that this sink will get cleaned up (TreeReconstructFlag = 1 should be already set in sink.c) if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
+                host_walk_shadow_update_particle(i);
 #ifdef SINK_ALPHADISK_ACCRETION
                 P[i].Sink_Mass_Reservoir = 0; // just to be safe
 #endif
@@ -830,13 +855,35 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             if(Mdot_wind > 0 && P[i].Sink_Mdot > 0)
             {
                 double eff_jet = f_jet_kinetic * evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass);
-                double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
-                double eta_jet = Mdot_jet / P[i].Sink_Mdot;
-                frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
-                if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and change the mass in the jet to make up the difference */
-                    frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
-                    masscorrfac_fast = fraction_to_spawn_in_jet/(1.-fraction_to_spawn_in_jet) * (frac_clight_jet*frac_clight_jet/(2.*eff_jet) * (Mdot_wind / P[i].Sink_Mdot) - 1.);
-                    masscorrfac_fast = DMAX(masscorrfac_fast , 0.01); /* if even all of the outflow mass at this speed cannot carry the desired power, this is the most it can do */
+                if(!(eff_jet > MIN_REAL_NUMBER) || !isfinite(eff_jet)) {
+                    fraction_to_spawn_in_jet = 0.;
+                } else {
+                    double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
+                    double eta_jet = Mdot_jet / P[i].Sink_Mdot;
+                    frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
+                    if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and adjust mass ratio / jet spawn fraction to preserve exact jet mass flux & power */
+                        frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
+                        const double masscorrfac_fast_min = 1.0, masscorrfac_fast_max = 100.0;
+                        const double inv_R_minus_1 = (frac_clight_jet*frac_clight_jet / (2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot) - 1.;
+                        if(!isfinite(inv_R_minus_1)) {
+                            fraction_to_spawn_in_jet = 0.;
+                        } else if(inv_R_minus_1 <= 0.) {
+                            /* Even converting the entire outflow at frac_clight_jet cannot exceed target power: make all cells jet cells at m_default (no reservoir overdraw). */
+                            masscorrfac_fast = masscorrfac_fast_min;
+                            fraction_to_spawn_in_jet = 1.;
+                        } else {
+                            masscorrfac_fast = (fraction_to_spawn_in_jet / (1. - fraction_to_spawn_in_jet)) * inv_R_minus_1;
+                            if(masscorrfac_fast > masscorrfac_fast_max) {
+                                /* Keep jet cell mass >= m_wind/100 and lower jet spawn frequency f = M_max / (X + M_max) to conserve exact Mdot_jet, v_jet, and E_jet. */
+                                masscorrfac_fast = masscorrfac_fast_max;
+                                fraction_to_spawn_in_jet = masscorrfac_fast_max / (inv_R_minus_1 + masscorrfac_fast_max);
+                            } else if(masscorrfac_fast < masscorrfac_fast_min) {
+                                /* Symmetric lower cap: keep m_jet <= m_wind (m0 = m_default, preventing reservoir overdraw) and raise f = 1 / (X + 1). */
+                                masscorrfac_fast = masscorrfac_fast_min;
+                                fraction_to_spawn_in_jet = masscorrfac_fast_min / (inv_R_minus_1 + masscorrfac_fast_min);
+                            }
+                        }
+                    }
                 }
             } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
 #endif
@@ -1040,8 +1087,13 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         get_wind_spawn_magnetic_field(j, mode, jy, jz, dpdir, d_r);
 #endif
 #ifdef COSMIC_RAY_FLUID
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         CellP[j].DtCREgyNewInjectionFromShocks=0;
+#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
+        CellP[j].CRShock = {};
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[j].CRShockCoolingPayment = 0.;
+#endif
 #endif
         int k_CRegy; for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++) /* initialize CR energy and other related terms to nil */
         {
@@ -1102,7 +1154,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
         double dEcr = eps_cr * P[j].Mass * fac_wind_corr * C_LIGHT_CODE*C_LIGHT_CODE;
 #if defined(SINK_RIAF_SUBEDDINGTON_MODEL) || defined(SINK_TEST_WIND_MIXED_FASTSLOW)
-        if(mode != 1) {dEcr=0;} else if(P[i].Type==5) {dEcr *= mass_of_new_particle_default / (fraction_to_spawn_in_jet * P[j].Mass);} /* only the jet cells carry CR energy: weight by their mass and number fraction so the total over the outflow is preserved */
+        if(mode != 1) {dEcr=0;} else if(P[i].Type==5) {dEcr = (fraction_to_spawn_in_jet > 0. && P[j].Mass > 0.) ? (dEcr * mass_of_new_particle_default / (fraction_to_spawn_in_jet * P[j].Mass)) : 0.;} /* only the jet cells carry CR energy: weight by their mass and number fraction so the total over the outflow is preserved */
 #endif
         if(P[i].Type==4) {dEcr=0;} /* stellar ejecta are not powered by accretion: their CRs are injected below */
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
@@ -1121,6 +1173,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         force_add_element_to_tree(i0, j);// (buggy) /* we solve this by only calling the merge/split algorithm when we're doing the new domain decomposition */
     }
     if(drain_ssp_source) {P[i].Mass = 0;}
+    host_walk_shadow_update_particle(i);
     if(drain_ssp_source || drain_ssp_balance || *unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
     return n_particles_split;
 }

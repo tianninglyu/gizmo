@@ -79,13 +79,12 @@ struct MechFBActiveState {
      * per active per iter. */
     struct MechFBGasDelta *LocalGasMechFBInfoTemp;   /* home-side j-write target (SharedSpace) */
     struct MechFBGasDelta *d_gas_iter;               /* ghost-side scratch (Mode A multi-rank only; nullptr when num_ghosts==0) */
+    struct MechFBTouchedList home_touched;           /* bounded list of touched home gas cells */
+    struct MechFBTouchedList ghost_touched;          /* bounded list of touched ghost gas slots */
     int                    num_local_gas;            /* = N_gas      ; home/non-gas boundary */
     int                    num_local_particles;      /* = NumPart    ; non-gas/imported-ghost boundary */
     struct particle_data  *P_base;                   /* dctx.P; pair_kernel needs full P array for the refactored legacy kernel */
     struct gas_cell_data  *CellP_base;               /* dctx.CellP; nullable when CellP unavailable */
-    int                   *d_touched_local_gas;      /* compact list of local gas cells transitioning N_injected 0->1 */
-    int                   *d_n_touched_local_gas;    /* atomic count (>cap signals fallback full scan) */
-    int                    touched_local_gas_cap;
 };
 
 /* AccumData = legacy MechFBOut (M_coupled + Area_weighted_sum[]). */
@@ -122,10 +121,9 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
     /* SharedSpace pointers (host-allocated by toplevel + populate_device_context). */
     struct MechFBGasDelta      *LocalGasMechFBInfoTemp;  /* SharedSpace, length num_local_gas */
     struct MechFBGasDelta      *d_gas_iter;              /* SharedSpace, length n_ghost_alloc, nullptr in Mode B */
+    struct MechFBTouchedList    home_touched;            /* SharedSpace touched-cell tracker for home gas */
+    struct MechFBTouchedList    ghost_touched;           /* SharedSpace touched-slot tracker for ghosts */
     const struct MechFBLocalIn *per_active_local;        /* SharedSpace, length num_active; repacked per iter */
-    int                        *d_touched_local_gas;     /* SharedSpace compact touched local gas indices */
-    int                        *d_n_touched_local_gas;   /* SharedSpace atomic touched count */
-    int                         touched_local_gas_cap;
 };
 
 /* ============================================================================
@@ -145,6 +143,7 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
 struct MechFBSpec {
     /* Identity */
     static constexpr const char *loop_name = "mechfb";
+    static constexpr int          modeb_omp_work_per_active = 16; /* multi-pass feedback search walks ~10^2-10^3 neighbors/star; count each active as 16 units of neighbour work */
     /* Eval-thread tier: every j-side write is a Kokkos::atomic_* into the
      * MechFBGasDelta buffer (gd) — atomic_add for the reductions (m/TE/KE/Z/p/
      * CR/N/dust injected), atomic_max for max_source_wakeup (order-invariant).
@@ -212,13 +211,9 @@ struct MechFBSpec {
          * capacity for device-side reads. */
         struct MechFBGasDelta       *d_gas_iter;                /* SharedSpace, length n_ghost_alloc; nullptr when num_ghosts==0 */
         int                          n_ghost_alloc;             /* current d_gas_iter capacity */
-
-        /* MA-N validation counter: incremented in callback pack_fn each time a
-         * ghost-side MechFBGasDelta entry is shipped. End of mechfb_run_iterative
-         * MPI_Allreduce-sums across ranks and rank-0 prints; nonzero proves the
-         * new Mode-A-multi-rank ghost-writeback path was actually exercised
-         * ("did not abort" alone is not sufficient evidence). */
-        long long                    total_ghost_packs;
+        struct MechFBTouchedList     home_touched;              /* borrowed from persistent home buffer */
+        struct MechFBTouchedList     ghost_touched;             /* borrowed from persistent ghost buffer */
+        int                          used_device_path;          /* 1 if Mode A ran on device and needs post-call fence */
 
     };
 
@@ -226,6 +221,7 @@ struct MechFBSpec {
      * Host hooks. Bodies in mechfb_loop.cc.
      * ==================================================================== */
     static bool        is_active(int particle_index);
+    static bool        is_active_for_iter(const neighbor_loop_args_iterative& args, int i, int iter_index);
     static double      search_radius(const neighbor_loop_args& args, int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
@@ -285,7 +281,7 @@ struct MechFBSpec {
      * mechfb_writeback_detail (mechfb_loop.cc) ships nonzero ghost-side
      * MechFBGasDelta entries to home ranks. ghost_writeback_begin populates
      * the bundle's Ctx from Aux (d_gas_iter, LocalGasMechFBInfoTemp,
-     * num_local_gas, total_ghost_packs counter); ghost_writeback_end fences
+     * num_local_gas); ghost_writeback_end fences
      * Kokkos so device atomic writes to d_gas_iter are visible to the host
      * bundle scan, then calls _end_bundle which packs/MPI/applies via
      * mechfb_gas_delta_{nonzero,zero,add} helpers (TU-local in mechfb_loop.cc;
@@ -345,7 +341,9 @@ struct MechFBSpec {
          * Computed ONCE per active per iter here; pair_kernel reads via
          * active.source_mode. Takes scalars for All.cf_atime / All.cf_a3inv /
          * All.CosmicRay_SNeFraction / UNIT_*_IN_* reads. */
-        mechanical_fb_per_source_setup(a.local, a.loop_iteration, scalars, a.source_mode);
+        if (a.is_active_this_mode) {
+            mechanical_fb_per_source_setup(a.local, a.loop_iteration, scalars, a.source_mode);
+        }
 
         /* Snapshot DeviceContext fields the pair kernel needs but cannot read
          * directly (pair_kernel has no ctx parameter).
@@ -360,13 +358,12 @@ struct MechFBSpec {
          * active rank (the bind hook is idempotent there). */
         a.LocalGasMechFBInfoTemp = dctx.LocalGasMechFBInfoTemp;
         a.d_gas_iter             = dctx.d_gas_iter;
+        a.home_touched           = dctx.home_touched;
+        a.ghost_touched          = dctx.ghost_touched;
         a.num_local_gas          = dctx.num_local_gas;
         a.num_local_particles    = dctx.num_local_particles;
         a.P_base                 = dctx.P;
         a.CellP_base             = dctx.CellP;
-        a.d_touched_local_gas    = dctx.d_touched_local_gas;
-        a.d_n_touched_local_gas  = dctx.d_n_touched_local_gas;
-        a.touched_local_gas_cap  = dctx.touched_local_gas_cap;
 
         return a;
     }
@@ -390,17 +387,17 @@ struct MechFBSpec {
      * rank-local value put there would NOT travel with the query and the two
      * ranks would compute different physics for the same pair; such a field
      * belongs in ActiveData, which does travel. */
+    KOKKOS_INLINE_FUNCTION
     static void bind_active_to_eval_context(const DeviceContext& eval_ctx,
                                              ActiveData& active) {
         active.LocalGasMechFBInfoTemp = eval_ctx.LocalGasMechFBInfoTemp;
         active.d_gas_iter             = eval_ctx.d_gas_iter;
+        active.home_touched           = eval_ctx.home_touched;
+        active.ghost_touched          = eval_ctx.ghost_touched;
         active.num_local_gas          = eval_ctx.num_local_gas;
         active.num_local_particles    = eval_ctx.num_local_particles;
         active.P_base                 = eval_ctx.P;
         active.CellP_base             = eval_ctx.CellP;
-        active.d_touched_local_gas    = eval_ctx.d_touched_local_gas;
-        active.d_n_touched_local_gas  = eval_ctx.d_n_touched_local_gas;
-        active.touched_local_gas_cap  = eval_ctx.touched_local_gas_cap;
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -483,10 +480,9 @@ struct MechFBSpec {
             /*ghost_gas_delta     */ i_active.d_gas_iter,
             /*num_local_gas       */ i_active.num_local_gas,
             /*num_local_particles */ i_active.num_local_particles,
-            dp, r2, accum,
-            i_active.d_touched_local_gas,
-            i_active.d_n_touched_local_gas,
-            i_active.touched_local_gas_cap);
+            /*home_touched        */ i_active.home_touched,
+            /*ghost_touched       */ i_active.ghost_touched,
+            dp, r2, accum);
     }
 };
 
@@ -500,7 +496,9 @@ struct MechFBSpec {
 int  mechfb_compute_num_modes(void);
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                                 int num_local_gas);
+                                 int num_local_gas,
+                                 const int *active_modes = nullptr,
+                                 int num_active_modes = 0);
 
 #endif /* GALSF_FB_MECHANICAL */
 

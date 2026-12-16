@@ -47,24 +47,36 @@
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
     !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
-    !defined(CRFLUID_INJECTION_AT_SHOCKS) && \
+    !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)) && \
     !defined(RT_EVOLVE_INTENSITIES) && \
     (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
 #define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
 #endif
 
-/* Compact 64-byte POD caching frozen pair geometry from transport sub-step 0
- * for the prefix of CSR pairs that execute on later sub-steps (s > 0). */
+/* Compact POD caching frozen pair geometry from transport sub-step 0
+ * for the prefix of CSR pairs that execute on later sub-steps (s > 0).
+ * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
+ * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth). */
+#if !defined(COSMIC_RAY_FLUID)
+#define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
+#endif
 struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
     double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
     double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
     double r;                /* kernel.r */
+#endif
     double Particle_Size_j;  /* cell size of neighbor j */
 };
+#ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+static_assert(sizeof(struct transport_substep_pair_geom) == 48,
+              "RT-only transport_substep_pair_geom must be 48 bytes");
+#else
 static_assert(sizeof(struct transport_substep_pair_geom) == 64,
               "transport_substep_pair_geom must be 64 bytes");
+#endif
 static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::value,
               "transport_substep_pair_geom must be trivially copyable");
 static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,
@@ -238,9 +250,11 @@ struct transport_substep_cell_compact {
 
 #if !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
 #define TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-/* Substep-0-only geometry companion (~96 B/cell) held in device HBM only for the
- * duration of sub-step 0 and freed immediately afterward. Supplies the exact inputs
- * needed by compute_finitevol_faces() and inactive-neighbor wakeup detection without
+/* Substep-0-only geometry companion (~96 B/cell): active only for sub-step 0 and
+ * retained in the idle device HBM pool across non-decomp steps up to the 1024 MiB
+ * combined pool cap (freed on domain decomposition, full gravity tree builds,
+ * transport-acquire trim, or teardown). Supplies the exact inputs needed by
+ * compute_finitevol_faces() and inactive-neighbor wakeup detection without
  * reading full 3.4 KB CellP over XNACK or bloating transport_substep_cell_compact. */
 struct transport_substep_cell_geom {
     Vec3<MyDouble> Pos;
@@ -255,6 +269,317 @@ struct transport_substep_cell_geom {
 #endif
     signed char TimeBin;
 };
+
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && \
+    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(GENERAL_RELATIVITY) && \
+    !defined(HYDRO_MESHLESS_FINITE_VOLUME) && \
+    !defined(HYDRO_SPH) && \
+    !defined(EOS_ANEOS) && \
+    !defined(EOS_TILLOTSON) && \
+    !defined(EOS_HELMHOLTZ) && \
+    !defined(MHD_MODIFIED_GRADIENT) && \
+    !defined(KERNEL_CRK_FACES) && \
+    !defined(COSMIC_RAY_FLUID) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && \
+    !defined(SHEARING_BOX) && \
+    !defined(TURB_DIFF_DYNAMIC)
+#define TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE 1
+
+/* SSOT POD payloads & KOKKOS_INLINE_FUNCTION pack/unpack for two-tier compact ghost restore
+ * (shared verbatim between host transport_subcycle.cc and GPU-direct density_gpu.cc). */
+struct transport_restore_tier1_payload {
+    decltype(particle_data::Pos) Pos;
+    decltype(particle_data::Mass) Mass;
+    decltype(particle_data::KernelRadius) KernelRadius;
+    decltype(particle_data::dt_step) dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    decltype(particle_data::TimestepDilationFactor) TimestepDilationFactor;
+#endif
+#ifdef SINK_WIND_SPAWN
+    decltype(particle_data::ID) ID;
+#endif
+    decltype(gas_cell_data::Density) Density;
+    decltype(gas_cell_data::VelPred) VelPred;
+    decltype(gas_cell_data::NV_T) NV_T;
+    decltype(gas_cell_data::ConditionNumber) ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
+#endif
+    decltype(gas_cell_data::Rad_E_gamma_Pred) Rad_E_gamma_Pred;
+    decltype(gas_cell_data::Rad_Flux_Pred) Rad_Flux_Pred;
+    decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
+#ifdef RT_FLUXLIMITER
+    decltype(gas_cell_data::Rad_Flux_Limiter) Rad_Flux_Limiter;
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    decltype(gas_cell_data::ET) ET;
+#endif
+#ifdef RT_INFRARED
+    decltype(gas_cell_data::Radiation_Temperature) Radiation_Temperature;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    decltype(gas_cell_data::DelayTime) DelayTime;
+#endif
+    decltype(particle_data::Type) Type;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    decltype(gas_cell_data::FlagForConstrainedGradients) FlagForConstrainedGradients;
+#endif
+    decltype(particle_data::TimeBin) TimeBin;
+#ifdef HYDRO_MULTIFLUID
+    decltype(particle_data::FluidType) FluidType;
+#endif
+};
+
+static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_pack_one(
+    const struct particle_data *P_arr, const struct gas_cell_data *C_arr,
+    int n_gas, int index, struct transport_restore_tier1_payload &dst)
+{
+    memset(&dst, 0, sizeof(dst));
+    const struct particle_data &p = P_arr[index];
+    dst.Type         = p.Type;
+    dst.Mass         = p.Mass;
+    dst.TimeBin      = p.TimeBin;
+    dst.Pos          = p.Pos;
+    dst.KernelRadius = p.KernelRadius;
+    dst.dt_step      = p.dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    dst.TimestepDilationFactor = p.TimestepDilationFactor;
+#endif
+#ifdef SINK_WIND_SPAWN
+    dst.ID = p.ID;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    dst.FluidType = p.FluidType;
+#endif
+    if(p.Type != 0 || index >= n_gas) {return;}
+    const struct gas_cell_data &c = C_arr[index];
+    dst.Density         = c.Density;
+    dst.VelPred         = c.VelPred;
+    dst.NV_T            = c.NV_T;
+    dst.ConditionNumber = c.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    dst.FlagForConstrainedGradients = c.FlagForConstrainedGradients;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    dst.DelayTime = c.DelayTime;
+#endif
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+        dst.Rad_E_gamma_Pred[kf] = c.Rad_E_gamma_Pred[kf];
+        dst.Rad_Flux_Pred[kf]    = c.Rad_Flux_Pred[kf];
+        dst.Rad_Kappa[kf]        = c.Rad_Kappa[kf];
+#ifdef RT_FLUXLIMITER
+        dst.Rad_Flux_Limiter[kf] = c.Rad_Flux_Limiter[kf];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        dst.ET[kf]               = c.ET[kf];
+#endif
+    }
+#ifdef RT_INFRARED
+    dst.Radiation_Temperature = c.Radiation_Temperature;
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
+    struct particle_data *P_arr, struct gas_cell_data *C_arr,
+    integertime ti_current, int index, const struct transport_restore_tier1_payload &src)
+{
+    struct particle_data &p = P_arr[index];
+    p.Type         = src.Type;
+    p.Mass         = src.Mass;
+    p.TimeBin      = src.TimeBin;
+    p.Pos          = src.Pos;
+    p.KernelRadius = src.KernelRadius;
+    p.dt_step      = src.dt_step;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    p.TimestepDilationFactor = src.TimestepDilationFactor;
+#endif
+#ifdef SINK_WIND_SPAWN
+    p.ID = src.ID;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    p.FluidType = src.FluidType;
+#endif
+    p.Ti_current = ti_current;
+    if(p.Type != 0) {return;}
+    struct gas_cell_data &c = C_arr[index];
+    c.Density         = src.Density;
+    c.VelPred         = src.VelPred;
+    c.NV_T            = src.NV_T;
+    c.ConditionNumber = src.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    c.FlagForConstrainedGradients = src.FlagForConstrainedGradients;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    c.DelayTime = src.DelayTime;
+#endif
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+        c.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
+        c.Rad_Flux_Pred[kf]    = src.Rad_Flux_Pred[kf];
+        c.Rad_Kappa[kf]        = src.Rad_Kappa[kf];
+#ifdef RT_FLUXLIMITER
+        c.Rad_Flux_Limiter[kf] = src.Rad_Flux_Limiter[kf];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        c.ET[kf]               = src.ET[kf];
+#endif
+    }
+#ifdef RT_INFRARED
+    c.Radiation_Temperature = src.Radiation_Temperature;
+#endif
+}
+
+struct transport_restore_tier2_payload {
+    decltype(particle_data::NumNgb) NumNgb;
+    decltype(gas_cell_data::Mass) Mass;
+    decltype(gas_cell_data::Pressure) Pressure;
+    decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
+    decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
+    decltype(gas_cell_data::FaceClosureError) FaceClosureError;
+    decltype(gas_cell_data::Temperature) Temperature;
+    decltype(gas_cell_data::Gamma) Gamma;
+    decltype(gas_cell_data::MeanMolecularWeight) MeanMolecularWeight;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    decltype(gas_cell_data::u_anchor) u_anchor;
+#endif
+#ifdef EOS_GENERAL
+    decltype(gas_cell_data::SoundSpeed) SoundSpeed;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    decltype(gas_cell_data::MolecularMassFraction) MolecularMassFraction;
+    decltype(gas_cell_data::Ne) Ne;
+#endif
+    Vec3<MyDouble> Grad_Density;
+    Vec3<MyDouble> Grad_Pressure;
+    Mat3<MyDouble> Grad_Velocity;
+#ifdef DOGRAD_SOUNDSPEED
+    Vec3<MyDouble> Grad_SoundSpeed;
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    Vec3<MyDouble> Grad_InternalEnergy;
+#endif
+#ifdef MAGNETIC
+    decltype(gas_cell_data::BPred) BPred;
+    Mat3<MyDouble> Grad_B;
+#ifdef DIVBCLEANING_DEDNER
+    decltype(gas_cell_data::PhiPred) PhiPred;
+    Vec3<MyDouble> Grad_Phi;
+#endif
+#endif
+};
+
+static KOKKOS_INLINE_FUNCTION void transport_restore_tier2_pack_one(
+    const struct particle_data *P_arr, const struct gas_cell_data *C_arr,
+    int n_gas, int index, struct transport_restore_tier2_payload &dst)
+{
+    memset(&dst, 0, sizeof(dst));
+    if(P_arr[index].Type != 0 || index >= n_gas) {return;}
+    const struct particle_data &p = P_arr[index];
+    const struct gas_cell_data &c = C_arr[index];
+    dst.NumNgb              = p.NumNgb;
+    dst.Mass                = c.Mass;
+    dst.Pressure            = c.Pressure;
+    dst.InternalEnergyPred  = c.InternalEnergyPred;
+    dst.MaxSignalVel        = c.MaxSignalVel;
+    dst.FaceClosureError    = c.FaceClosureError;
+    dst.Temperature         = c.Temperature;
+    dst.Gamma               = c.Gamma;
+    dst.MeanMolecularWeight = c.MeanMolecularWeight;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    dst.u_anchor = c.u_anchor;
+#endif
+#ifdef EOS_GENERAL
+    dst.SoundSpeed = c.SoundSpeed;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    dst.MolecularMassFraction = c.MolecularMassFraction;
+    dst.Ne                    = c.Ne;
+#endif
+    dst.Grad_Density  = c.Gradients.Density;
+    dst.Grad_Pressure = c.Gradients.Pressure;
+    dst.Grad_Velocity = c.Gradients.Velocity;
+#ifdef DOGRAD_SOUNDSPEED
+    dst.Grad_SoundSpeed = c.Gradients.SoundSpeed;
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    dst.Grad_InternalEnergy = c.Gradients.InternalEnergy;
+#endif
+#ifdef MAGNETIC
+    dst.BPred  = c.BPred;
+    dst.Grad_B = c.Gradients.B;
+#ifdef DIVBCLEANING_DEDNER
+    dst.PhiPred  = c.PhiPred;
+    dst.Grad_Phi = c.Gradients.Phi;
+#endif
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION void transport_restore_tier2_unpack_one(
+    struct particle_data *P_arr, struct gas_cell_data *C_arr,
+    int index, const struct transport_restore_tier2_payload &src)
+{
+    if(P_arr[index].Type != 0) {return;}
+    struct particle_data &p = P_arr[index];
+    struct gas_cell_data &c = C_arr[index];
+    p.NumNgb              = src.NumNgb;
+    c.Mass                = src.Mass;
+    c.Pressure            = src.Pressure;
+    c.InternalEnergyPred  = src.InternalEnergyPred;
+    c.MaxSignalVel        = src.MaxSignalVel;
+    c.FaceClosureError    = src.FaceClosureError;
+    c.Temperature         = src.Temperature;
+    c.Gamma               = src.Gamma;
+    c.MeanMolecularWeight = src.MeanMolecularWeight;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    c.u_anchor = src.u_anchor;
+#endif
+#ifdef EOS_GENERAL
+    c.SoundSpeed = src.SoundSpeed;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    c.MolecularMassFraction = src.MolecularMassFraction;
+    c.Ne                    = src.Ne;
+#endif
+    c.Gradients.Density  = src.Grad_Density;
+    c.Gradients.Pressure = src.Grad_Pressure;
+    c.Gradients.Velocity = src.Grad_Velocity;
+#ifdef DOGRAD_SOUNDSPEED
+    c.Gradients.SoundSpeed = src.Grad_SoundSpeed;
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+    c.Gradients.InternalEnergy = src.Grad_InternalEnergy;
+#endif
+#ifdef MAGNETIC
+    c.BPred       = src.BPred;
+    c.Gradients.B = src.Grad_B;
+#ifdef DIVBCLEANING_DEDNER
+    c.PhiPred       = src.PhiPred;
+    c.Gradients.Phi = src.Grad_Phi;
+#endif
+#endif
+}
+#endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 #endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
 
 #if defined(RADTRANSFER) && defined(RT_INFRARED) && \
@@ -266,6 +591,53 @@ struct transport_substep_cell_geom {
     !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
     !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
 #define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(RT_EVOLVE_INTENSITIES)
+#define TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE 1
+/* Single-source-of-truth wire layout shared by transport_subcycle.cc, cooling.cc (kick export),
+ * and density_gpu.cc (direct GPU ghost unpack). Field order matches transport_substep_ghost_fields. */
+static constexpr size_t TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES =
+      sizeof(MyFloat) * N_RT_FREQ_BINS
+    + sizeof(MyFloat)
+    + sizeof(MyFloat)
+    + sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS;
+
+/* Packed POD wire record matching transport_substep_direct_ghost_pack_wire/unpack_wire byte-for-byte
+ * for coalesced GPU-direct pack/unpack kernels (no padding because every field has MyFloat alignment). */
+struct transport_substep_direct_ghost_wire_rec {
+    MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    MyFloat Rad_Kappa_IR;
+    MyFloat Radiation_Temperature;
+    Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];
+};
+static_assert(sizeof(struct transport_substep_direct_ghost_wire_rec) == TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES,
+              "transport_substep_direct_ghost_wire_rec must match wire byte layout with zero padding");
+
+static inline void transport_substep_direct_ghost_pack_wire(
+    char *dst,
+    const MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat kappa_ir,
+    MyFloat rad_temp,
+    const Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(dst, rad_e, sizeof(MyFloat) * N_RT_FREQ_BINS); dst += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(dst, &kappa_ir, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, &rad_temp, sizeof(MyFloat));               dst += sizeof(MyFloat);
+    memcpy(dst, rad_flux, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
+
+static inline void transport_substep_direct_ghost_unpack_wire(
+    const char *src,
+    MyFloat rad_e[N_RT_FREQ_BINS],
+    MyFloat *kappa_ir,
+    MyFloat *rad_temp,
+    Vec3<MyFloat> rad_flux[N_RT_FREQ_BINS])
+{
+    memcpy(rad_e, src, sizeof(MyFloat) * N_RT_FREQ_BINS); src += sizeof(MyFloat) * N_RT_FREQ_BINS;
+    memcpy(kappa_ir, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_temp, src, sizeof(MyFloat));               src += sizeof(MyFloat);
+    memcpy(rad_flux, src, sizeof(Vec3<MyFloat>) * N_RT_FREQ_BINS);
+}
+#endif
 #endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */

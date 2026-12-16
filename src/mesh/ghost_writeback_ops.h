@@ -47,11 +47,14 @@
 
 #include "../declarations/allvars.h"
 #include "ghost_writeback.h"
+#include "../core/wakeup_sidecar.h"
 
 /* ============================================================================
  * gw_detail — engine-internal namespace; the manifest macros below dispatch
  * here. Physics authors do not reference gw_detail directly.
  * ========================================================================== */
+void host_walk_shadow_update_particle(int i);
+
 namespace gw_detail {
 
 /* Structural wakeup-field detector (keyed on the FIELD member pointer, never a
@@ -89,6 +92,9 @@ struct ParticleMinOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -178,6 +184,9 @@ struct ParticleMaxOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -208,7 +217,7 @@ struct ParticleMaxOp {
              * ghost-received home wakeup, and flag local wakeup work (mirrors
              * the generator-side need_wakeup signal; harmless if already set). */
             if (P[d->home_index].wakeup != 0) {
-                if (WakeupDirty) { WakeupDirty[d->home_index] = 1; }
+                wakeup_sidecar_mark(d->home_index);
                 NeedToWakeupParticles_local = 1;
             }
         }
@@ -264,6 +273,9 @@ struct ParticleMulOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -412,6 +424,9 @@ struct ParticleAddOp {
         c->num_ghosts = num_ghosts;
         if (num_ghosts <= 0) { c->snap = nullptr; return; }
         c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
         for (int g = 0; g < num_ghosts; g++) {
             c->snap[g] = P[num_local + g].*MemPtr;
         }
@@ -435,6 +450,9 @@ struct ParticleAddOp {
         (void)vctx;
         const Delta *d = static_cast<const Delta*>(in_delta);
         P[d->home_index].*MemPtr += d->delta;
+        if constexpr (std::is_same<FieldT, decltype(particle_data::Mass)>::value) {
+            if constexpr (MemPtr == &particle_data::Mass) {host_walk_shadow_update_particle(d->home_index);}
+        }
     }
 
     static void cleanup_fn(void *vctx) {

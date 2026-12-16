@@ -28,18 +28,30 @@
 /* function for allocating temp BH data struc needed for feedback routines*/
 void sink_start(void)
 {
-    int i, Nbh;
-
-    /* count the num BHs on this task */
-    N_active_loc_Sink=0;
-    for (int i : ActiveParticleList)
+    const long n_act = (long) ActiveParticleList.size();
+    const int *act = ActiveParticleList.data();
+    int *gpu_sinks = NULL;
+    int gpu_n_sinks = 0;
+    const int used_gpu = (n_act > 0 && n_act <= (long)INT_MAX
+                          && gizmo_gpu_filter_active_sinks(act, (int)n_act, &gpu_sinks, &gpu_n_sinks)) ? 1 : 0;
+    if(used_gpu)
     {
-        if(sink_isactive(i))
+        N_active_loc_Sink = gpu_n_sinks;
+        SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data));
+        memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
+        for(int out = 0; out < N_active_loc_Sink; out++)
         {
-            P[i].IndexMapToTempStruc = N_active_loc_Sink;         /* allows access via SinkTempInfo[P[i].IndexMapToTempStruc] */
-            N_active_loc_Sink++;                     /* N_active_loc_Sink now set for BH routines */
+            const int i = gpu_sinks[out];
+            P[i].IndexMapToTempStruc = out;
+            SinkTempInfo[out].index = i;
         }
+        free(gpu_sinks);
+        return;
     }
+
+    auto is_act_sink = [act](long k) { return sink_isactive(act[k]) != 0; };
+    GizmoOrderedSelection sel;
+    N_active_loc_Sink = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, is_act_sink);
 
     /* allocate the sink temp struct, plus one spare row past the active ones: sink_tempinfo_index() routes a sink
        holding a stale index there, so no active sink's row is touched before the run stops */
@@ -47,14 +59,14 @@ void sink_start(void)
 
     memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
 
-    Nbh=0;
-    for (int i : ActiveParticleList)
+    if(N_active_loc_Sink > 0)
     {
-        if(sink_isactive(i))
-        {
-            SinkTempInfo[Nbh].index = i;               /* only meaningful field set here */
-            Nbh++;
-        }
+        sel.fill(is_act_sink, [act](long k, long out) {
+            const int i = act[k];
+            P[i].IndexMapToTempStruc = (int) out; /* allows access via SinkTempInfo[P[i].IndexMapToTempStruc] */
+            SinkTempInfo[out].index = i;          /* only meaningful field set here */
+            return false;
+        });
     }
 
     /* all future loops can now take the following form:
@@ -65,6 +77,32 @@ void sink_start(void)
      }
      */
 
+}
+
+/* Filter active sinks directly from SinkTempInfo[0..N_active_loc_Sink-1] (already built in
+ * ActiveParticleList order by sink_start()) rather than rescanning all of ActiveParticleList
+ * on the host CPU twice per sink neighbor loop. */
+bool sink_build_active_list(bool (*is_active)(int), int **list_out,
+                            int *num_local_active_out, const char *malloc_label)
+{
+    int num_local = 0;
+    for(int t = 0; t < N_active_loc_Sink; t++) {
+        const int i = (int) SinkTempInfo[t].index;
+        if(is_active(i)) {num_local++;}
+    }
+    int any_local = (num_local > 0) ? 1 : 0, any_global = 0;
+    MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    *num_local_active_out = num_local;
+    if(!any_global) { *list_out = nullptr; return false; }
+
+    int alloc_n = (num_local > 0) ? num_local : 1;
+    *list_out = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
+    int slot = 0;
+    for(int t = 0; t < N_active_loc_Sink; t++) {
+        const int i = (int) SinkTempInfo[t].index;
+        if(is_active(i)) { (*list_out)[slot++] = i; }
+    }
+    return true;
 }
 
 /* P[i].IndexMapToTempStruc, checked against this step's SinkTempInfo. sink_start() assigns the index only to
@@ -111,10 +149,13 @@ void sink_end(void)
                 medd += TimeBin_Sink_Medd[bin];
             }
         }
-        MPI_Reduce(&mass_holes, &total_mass_holes, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&mass_real, &total_mass_real, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&mdot, &total_mdot, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&medd, &total_mdoteddington, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        double loc_sink[4] = {mass_holes, mass_real, mdot, medd};
+        double glob_sink[4] = {0, 0, 0, 0};
+        MPI_Reduce(loc_sink, glob_sink, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        total_mass_holes = glob_sink[0];
+        total_mass_real = glob_sink[1];
+        total_mdot = glob_sink[2];
+        total_mdoteddington = glob_sink[3];
         if((ThisTask == 0) && (total_mdot > 0) && (total_mass_real > 0))
         {
             /* convert to solar masses per yr */
@@ -122,7 +163,7 @@ void sink_end(void)
             total_mdoteddington *= 1.0 / (sink_eddington_mdot(1) * All.TotSinks);
             fprintf(FdSinks, "%.16g %d %g %g %g %g %g\n", All.Time, All.TotSinks, total_mass_holes, total_mdot, mdot_in_msun_per_year, total_mass_real, total_mdoteddington);
         }
-        fflush(FdSinks);
+        if(ThisTask == 0) {fflush(FdSinks);}
 #ifdef OUTPUT_SINK_ACCRETION_HIST
         fflush(FdSinkSwallowDetails);
 #endif

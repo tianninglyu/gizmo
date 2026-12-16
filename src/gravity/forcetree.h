@@ -30,6 +30,9 @@
 #define BITFLAG_SUBTREE_NOT_IMPORTED       10  /* another rank's top leaf whose owner shipped nothing because no target here would open it:
                                                   the replicated copy is used as a truncated aggregate (grav_classify_node).  Set or cleared
                                                   for every foreign top leaf at each build by let_finalize_unredirected_foreign_topleaves. */
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+#define BITFLAG_PURE_TYPE4_NODE            11  /* imported LET node whose sender-side contents were exclusively Type-4 stars; preserved when BITFLAG_TYPEPRESENT_MASK is cleared on export */
+#endif
 
 /* Which particle TYPES are present below a node, one bit per type, packed into the spare high
  * bits of the same bitflags word the topology flags use.  Stored shifted so it cannot collide
@@ -73,6 +76,12 @@ void *gravity_primary_loop(void *p);
 int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_out, void *workspace,
                        int *exportflag, int *exportnodecount, int *exportindex);
 size_t force_treewalk_workspace_bytes_per_thread(int cap);
+/* FIRE long-range opacity can depend on tree-derived columns or cell grain state. */
+#if defined(RT_USE_GRAVTREE) && !(defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && \
+    !(defined(GALSF_FB_FIRE_RT_LONGRANGE) && (defined(RT_USE_TREECOL_FOR_NH) || defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)))
+#define GRAVTREE_STELLAR_SOURCE_CACHE
+void force_treewalk_begin_stellar_source_cache(void);
+#endif
 int force_treeevaluate_ewald_correction(int target, int *exportflag, int *exportnodecount, int *exportindex);
 void force_drift_node(int no, integertime time1);
 
@@ -81,6 +90,7 @@ void force_drift_node(int no, integertime time1);
  *  GravityHostWalkBelowActive or derived from GPUTreeOffloadMinCount). A count policy only;
  *  the dynamic tree update routes on its own count and guard in force_update_tree. */
 int gravity_walk_route_to_host(long long n_local_active);
+int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so
@@ -98,6 +108,9 @@ void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
 void force_finish_kick_nodes(void);
 void force_kick_top_shadow_on_treebuild(void);
+/* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node
+ * exchange + install, then the opening tests its host pack evaluated.  Zeros for a build that imported nothing. */
+void let_phase_report_local(long long out[4]);
 
 struct TopNodeKick
 {
@@ -140,6 +153,10 @@ void gravity_note_radius_growth_rates(const int *idx, int n);
 /* Widen every node box above each of idx[0..n), relocated discontinuously in the standing tree (inserted, or a
  * sink re-centred on its accreted mass or moved toward its potential minimum), to hold it; the top-level boxes widened ride the same flush. */
 void gravity_note_set_positions(const int *idx, int n);
+/* Particle i changed type in place in the standing tree (star formation, grain promotion, a FoF sink seed): the source-reach
+ * map's lists for its top leaf hold a reach per type, which need not cover its new type, so that leaf takes the node bound on
+ * every rank from the next flush, as for a placed particle.  Types change only at the end of a step, before that flush. */
+void gravity_note_retyped(int i);
 /* All ranks, once per step, after the kick and before the drift: every rank
  * learns the raised bounds (speed, kernel-length growth rate under dilation,
  * and box length for placed particles) of every top-level node any rank changed since the last flush, and
@@ -151,6 +168,7 @@ void gravity_clear_pending_motion_bounds(void);
 int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount, int *nextfree);
 int  force_exchange_pseudodata(void);          /* returns complete() status: nonzero = unmatched or stopped part-way (caller skips dependent pseudo-update) */
 void force_exchange_pseudodata_issue(void);    /* split for non-blocking overlap with LET */
+void force_exchange_pseudodata_progress(void); /* non-blocking main-thread progress nudge during LET */
 int  force_exchange_pseudodata_complete(void); /* pair to _issue; nonzero = unmatched (pending==NULL) or the post stopped part-way */
 void force_insert_pseudo_particles(void);
 void force_add_element_to_tree(int igas, int istar);
@@ -244,7 +262,8 @@ int    force_tree_is_allocated(void);   /* nonzero while tree storage is held */
  *  at zero because the count is not knowable when the tree is allocated.  Call once per tree
  *  build, before the first foreign node is installed; a rank importing nothing passes 0 and
  *  does nothing.  Leaves the tree untouched and returns nonzero if the memory is not there. */
-int    force_tree_grow_foreign_storage(long long foreign_needed);
+int    force_tree_foreign_needs_physical_grow(long long foreign_needed);
+int    force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any = 0);
 
 /*! Can a particle created at this index be carried by the tree that is standing right now?
  *  Father[] and Nextnode[]'s particle segment span All.TreeParticleSlots entries and are NOT resized

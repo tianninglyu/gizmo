@@ -23,6 +23,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/mpi_allgatherv_chunked.h"
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
 
 static unsigned long long ExecutableFNV1a64 = 0; /*!< 64-bit FNV-1a hash of the running executable (0 if it could not be read) */
@@ -90,7 +91,8 @@ int main(int argc, char **argv)
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_register_settings();  /* before Kokkos init, which asks a tool once whether it needs fences */
 #endif
-  gizmo_kokkos_initialize(argc, argv);  /* must come after MPI_Init; sets up CUDA device and thread pool */
+  gizmo_kokkos_initialize(argc, argv);  /* must come after MPI_Init; sets up CUDA/HIP device and thread pool */
+  gizmo_init_gpu_topology();            /* collective on GizmoNodeComm: detect ranks sharing one physical GPU/GCD */
   gizmo_kokkos_mem_register();  /* observe Kokkos allocations from here on (after Kokkos init, before GIZMO allocations) */
 #ifdef OUTPUT_TIMING_BREAKDOWN
   timing_breakdown_register();  /* time kernels, fences and OpenMP regions for cpu.txt from here on */
@@ -209,8 +211,7 @@ int main(int argc, char **argv)
 	         argv[1], (int) strlen(argv[1]), (int) sizeof(ParameterFile) - 1);
 	  fflush(stdout);
 	}
-      MPI_Finalize();
-      exit(1);
+      gizmo_clean_exit(1);
     }
   strcpy(ParameterFile, argv[1]);
 
@@ -260,7 +261,14 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
+#ifdef GALSF_RESOLVEDISM_RECORDS
+  single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
+  if(gizmo_poll_controlled_stop() != 0 || gizmo_controlled_stop_local_reason() != NULL) {badstop_exit = 1;}
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return badstop_exit;

@@ -46,8 +46,10 @@ uint64_t particle_event_rng_key(int i);
 double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
+long long gizmo_cgroup_headroom_bytes(void);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
 int gizmo_device_has_room(size_t bytes, double fraction);
+int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
 void gizmo_kept_list_grow(long long delta_bytes);
 void gizmo_kept_list_note_refused(long long bytes);
 long long report_comittable_memory(long long *MemTotal,
@@ -118,7 +120,7 @@ void compute_stellar_feedback(void);
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);
 
-void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp = P, struct gas_cell_data *cell = CellP);
@@ -183,6 +185,27 @@ GIZMO_GPU_FUNCTION static inline signed char min_work_bin(signed char a, signed 
    woken particle's step is limited relative to its fastest neighbour. Flags run from 1 (bin TIMEBINS-1) to TIMEBINS (bin 0). */
 GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return TIMEBINS - bin;}
 GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return TIMEBINS - flag;}
+#ifdef MAGNETIC
+/* Shared magnetic-field face-limiter mode for hydro reconstruction and MG divergence-projection assembly.
+   On MG-solve steps (skip_mg_solve == 0) and rejected-solve steps (skip_mg_solve == 2), constrained-gradient
+   fitting did not run, so use the standard bounded limiter (mode 1) identically in both mg_gradient_correction.cc
+   and hydro_core_meshless_functions.h. On non-solve CG steps (skip_mg_solve == 1), preserve mode -1 when both
+   cells have FlagForConstrainedGradients != 0. */
+GIZMO_GPU_FUNCTION static inline int mhd_B_face_limiter_mode(int flag_cg_i, int flag_cg_j, int skip_mg_solve)
+{
+#ifdef MHD_MODIFIED_GRADIENT
+    if((skip_mg_solve != 1) || (flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#elif defined(MHD_CONSTRAINED_GRADIENT)
+    (void)skip_mg_solve;
+    if((flag_cg_i == 0) || (flag_cg_j == 0)) {return 1;}
+    return -1;
+#else
+    (void)flag_cg_i; (void)flag_cg_j; (void)skip_mg_solve;
+    return 1;
+#endif
+}
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
 /* The MG face shift factor kappa: the correction moves both states of a face by (c_j - c_i) kappa A, and that face's coefficient in
    the solve is kappa |A|^2, so the solve minimises sum_faces (flux change)^2 / (kappa |A|^2). By default kappa = r^2/8 (Tu et al.).
@@ -288,10 +311,11 @@ static inline double rsol_correction_factor_for_velocity_terms(int k_freq, struc
  * compute_all_force_softening(). The _P form is the single source of truth and is
  * callable from device code; the host entry point in gravity/forcetree.cc forwards
  * to it so the ~40 existing call sites are unchanged. */
-GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, struct particle_data *pp) {return pp[p].ForceSoftening;}
+GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, const struct particle_data *pp) {return pp[p].ForceSoftening;}
 double ForceSoftening_KernelRadius(int p);
 double compute_force_softening_kernel_radius(int p); /* internal: source-of-truth softening computation */
 void   compute_all_force_softening(int mode);        /* mode=0 active-only; mode=1 all NumPart (init/restart) */
+int    gpu_compute_all_force_softening(int mode);    /* device sweep for compute_all_force_softening(); 1 if handled on GPU, 0 to fall back */
 GIZMO_GPU_FUNCTION inline double sigmoid_sqrt(double x) {return 0.5*(1 + x/sqrt(1+x*x));} /* inline for GPU single-TU; definition also in global.cc for non-GPU TUs */
 
 /* SSOT for "is this particle TYPE a stellar feedback/source candidate": type 4 is
@@ -507,15 +531,31 @@ void particle_receive_staging_init(void);   /* allocates the staging buffer wher
 int getNodeCount(void);
 void gizmo_node_comm_init(void);
 extern MPI_Comm GizmoNodeComm;
+extern MPI_Comm GizmoGpuComm;
+extern MPI_Comm GizmoNodeLeaderComm;
+extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
+extern int GizmoRanksPerGpu;
 extern int GizmoNodeCount;
+extern int GizmoHierCommEnabled;
+extern int GizmoUniformNodeSize;
+extern int GizmoNodeStripeAllgatherOk;
+extern int GizmoMpiGpuDirectEnabled;
+void gizmo_init_gpu_topology(void);
+extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len);
+void gizmo_mpi_allreduce_sum_hier_int_inplace(int *buf, size_t count);
+void gizmo_mpi_allreduce_sum_hier_float_inplace(float *buf, size_t count);
+int  gizmo_mpi_gpu_direct_enabled(void);
 /* Allocation families the memory ledger tracks outside the central Base arena.
    Each family updates its byte counter at its own allocation seam. */
 enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
+#if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+  GIZMO_MEM_SINGLE_STARS,       /* single-star records, stellar-evolution tables (galaxy_sf/) */
+#endif
   GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
 };
@@ -704,13 +744,28 @@ extern "C" const char *gizmo_kokkos_mem_unknown_space_name(void);  /* first unre
    host-compiled TUs including this header gain no dependency on <Kokkos_Core.hpp>; the space each one
    names is fixed by which function is called.  Zero cost when the allocation succeeds. */
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label);   /* SharedSpace/UVM: host- and device-readable */
+extern "C" void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what); /* preferred-location + other-side-accessed hint for managed buffers (0=none, 1=host, 2=device) */
+extern "C" void  gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what);         /* device-preferred + host-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
+extern "C" void *gizmo_gpu_alloc_mpi_direct(size_t nbytes, const char *label); /* device wire memory outside HIP's async pool */
+extern "C" void  gizmo_gpu_free_mpi_direct(void *ptr);                        /* after MPI requests and device uses have drained */
+bool gizmo_gpu_grow_mpi_direct(char *&ptr, size_t &capacity, size_t need, const char *label);
+void gizmo_gpu_mpi_direct_release(void);                                      /* superseded wire allocations, at shutdown */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
+extern "C" void  gizmo_gpu_free_shared(void *ptr);                                              /* releases gizmo_gpu_alloc_shared memory */
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
+extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed Kokkos::fence() */
+extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
+extern "C" int   gizmo_gpu_is_host_backend(void);                                               /* 1 when Kokkos DefaultExecutionSpace is host (OpenMP/Serial), 0 on discrete GPU (HIP/CUDA) */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
-extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */
+struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nbytes; };
+extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
+extern "C" void  gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign); /* bulk-migrates host-written foreign SoA slices to GPU HBM on HIP before treewalk */
+extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
+extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
 extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
@@ -720,6 +775,10 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
+extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
+extern "C" int gizmo_particle_storage_is_device_resident(void);      /* 1 when particle storage is confirmed device-HBM resident (Frontier HBM, GB200 HBM3e, discrete GPU), 0 on system memory or CPU builds */
+extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
+extern "C" void gpu_particles_arena_prefetch_to_device(void);
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
    no tree is allocated). Foreign "used" is the since-start high-water of Numforeignnodes
    (current-at-print is misleading: force_treeallocate resets it before a stop ledger).
@@ -754,6 +813,13 @@ void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
 int io_compare_P_GrNr_SubNr(const void *a, const void *b);
+void host_walk_shadow_invalidate(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_particle(int i);
+void host_walk_shadow_update_indices(const int *idx, int n);
+void host_walk_shadow_update_after_rearrange(int *touched, int n_touched, int new_n_local);
+void host_walk_shadow_validate_count(int expected_n_local);
+void host_walk_shadow_release(void);
 void drift_particle(int i, integertime time1);
 /* Drift a list of particles to time1, or the contiguous range [0, n_idx) when idx is
    null. Compacts to those not already there and runs them on the device when there
@@ -783,11 +849,52 @@ void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
 void hydro_substep_host_cache_release(void);
+void hydro_substep_dev_pool_trim(void);
+extern "C" int hydro_substep_dev_pool_trim_if_idle(void);
+extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void);
+extern "C" int transport_substep_kick_pool_trim_if_idle(void);
+extern "C" int transport_substep_geom_pool_trim_if_idle(void);
+extern "C" int  gradients_dev_pool_trim_if_idle(void);
+extern "C" void gravity_last_ninter_invalidate(void);
+extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
+extern "C" int  gpu_pm_pool_trim_if_idle(void);
+extern "C" void gradients_dev_pool_release_all(void);
+extern "C" int  gpu_let_install_ring_trim_if_idle(void);
+int let_w3_mpi_buffers_trim_if_idle(void);
+int ghost_mpi_buffers_trim_if_idle(void);
+extern "C" int ghost_device_staging_trim_if_idle(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
+int mode_d_gpudirect_ring_trim_if_idle(void);
+void transport_substep_geom_pool_release_all(void);
+/* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
+static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
+{
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)n_rows; (void)n_pairs;
+    return 0;
+#else
+    return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+#endif
+}
+void nlr_mode_a_staging_release(void);
+void nlr_mode_b_neighbor_cache_release(void);
+void nlr_mode_a_hbm_mirror_release(void);
+void hydro_force_device_ctx_pool_release(void);
+int  hydro_force_preloop_gpu(void);
+int  hydro_force_final_gpu(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
-void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode);
+void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
+int gpu_kicks_run(const int *active_list, int n_active, int mode);
+int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
+int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
+int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
+int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out);
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
+int gpu_pm_kick_run(int n_part, double dt_gravkick);
+void gpu_kicks_release(void);
 void x86_fix(void) ;
 
 void *mymalloc_fullinfo(const char *varname, size_t n, const char *func, const char *file, int linenr);
@@ -822,7 +929,7 @@ double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp,
 GIZMO_GPU_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CR_energy_spectrum_injection_fraction(int k_CRegy, int source_type, double shock_vel, int return_index_in_bin, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_cosmic_ray_anisotropic_closure_function_threechi(int target, int k_CRegy, struct gas_cell_data *cell);
-GIZMO_GPU_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode);
+GIZMO_GPU_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode, bool inject_net_flux=true);
 GIZMO_GPU_FUNCTION double evaluate_cr_transport_reductionfactor(int target, int k_CRegy, int mode, struct gas_cell_data *cell);
 double Get_AlfvenMachNumber_Local(int i, double vA_idealMHD_codeunits, int use_shear_corrected_vturb_flag, struct gas_cell_data *cell);
 double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_data *cell);
@@ -979,7 +1086,7 @@ void gizmo_hydro_corridor_end(void);
 
 size_t sizemax(size_t a, size_t b);
 
-void reconstruct_timebins(void);
+void reconstruct_timebins(int prefer_host = 0);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
 void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);
@@ -987,7 +1094,79 @@ void let_foreign_leaf_id_release(void);
 #endif
 int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes holding key */
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
+int domain_collect_owned_topleaves(int *out, int cap); /* sorted local owned top-leaf indices */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
+struct TimestepBinEntry {integertime ti; int bin; int flags;};
+struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; double sfr;};
+bool gpu_timestep_assignment_takes(long count);
+bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0);
+bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
+                                 TimestepChangeEvent **events_out, int *n_events_out,
+                                 int *flags_out);
+bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out);
+/* Compact inputs for host hmax updates on a lazily drifted tree. */
+struct GpuHmaxParticle {
+    double radius, scalar_radius, growth;
+    int type, growth_eligible;
+};
+bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count);
+#ifdef RT_SOURCE_INJECTION
+bool gpu_rt_source_candidates(std::vector<int> &candidates);
+#endif
+
+/* Device data plane of the domain decomposition (domain/gpu_domain.cc): the passes over P[]/CellP[] run on the
+ * device where the particle records live.  Each returns 1 when the device did the work, bit-identical to the host
+ * loop it stands in for, and 0 when it declined (host backend, coherent host/device memory, particle storage the
+ * device cannot read in place, fewer particles than the offload threshold, no device memory) -- the caller then
+ * runs that host loop.  A decline never leaves partial results behind. */
+struct domain_particle_record;   /* domain/domain_cost_functions.h */
+int  gpu_domain_device_storage_active(void);                                          /* 1 if discrete GPU-accessible particle storage is active */
+int  gpu_domain_takes(long long n);                                                   /* 1 if the device data plane takes a pass over n particles */
+int  gpu_domain_peano_keys(peanokey *key_out, int n);                                 /* key_out[i] = domain_peano_key(i), i < n */
+int  gpu_domain_extent_outgrown(int n, int *outgrown_out);                            /* any particle outside the current extent */
+int  gpu_domain_local_extent(int n, int grnr, double xmin_out[3], double xmax_out[3]);/* domain_findExtent's local min/max */
+int  gpu_domain_first_bad_type(int n, int *first_bad_out);                            /* smallest i with Type outside [0,5], else n */
+int  gpu_domain_particle_records(struct domain_particle_record *rec_out, int n, int grnr); /* the costing record of every particle */
+int  gpu_domain_set_dest(const int *dest, int n);                                     /* destination task of each particle, -1 if none */
+void gpu_domain_dest_invalidate(void);                                                /* particle slots moved: forget the destinations */
+int  gpu_domain_flag_exports(int n, int this_task, int grnr, uint64_t p_bytes, uint64_t g_bytes, uint64_t *bytes_out);
+int  gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, int *togo_gas);
+int  gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
+                             int direct, unsigned long long *order_out,
+                             struct particle_data *part_host, struct gas_cell_data *gas_host,
+                             struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
+int  gpu_domain_acquire_recv_buffers(long count_get, long count_get_gas,
+                                     struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
+int  gpu_domain_unpack_received(const struct particle_data *part_dev, const struct gas_cell_data *gas_dev,
+                                int gas_dst_start, long count_get_gas,
+                                int other_dst_start, long count_get_other);
+void gpu_domain_free_send_buffers(struct particle_data *part_dev, struct gas_cell_data *gas_dev);
+void gpu_domain_release_mpi_direct(void);
+struct GpuDeadMeta {
+    int   idx;
+    short type;
+    short timebin;
+    int   star_idx;
+};
+int  gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells); /* 1=done, 0=declined unmutated, -1=post-launch error */
+int  gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_cells);     /* 1=done, 0=declined unmutated, -1=post-launch error */
+int  gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, int n_gas_moves,
+                                       const int *ng_dst, const int *ng_src, int n_ng_moves); /* 1=done, 0=declined unmutated, -1=post-launch error */
+int  gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int *nongas_gas_out,
+                                          int max_swaps, int *n_gas_bad_out, int *n_nongas_gas_out);
+int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
+                                    long long *n_dead_gas_out, long long *n_dead_nongas_out);
+int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
+                                      int max_meta, int *n_meta_out);
+int  gpu_domain_timebin_compact(int n, uint16_t **tags_out, double *sfr_by_bin,
+                                double *sink_mass_by_bin, double *sink_dynmass_by_bin,
+                                double *sink_mdot_by_bin, double *sink_medd_by_bin);
+int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
+#ifdef SINK_PARTICLES
+int  gpu_domain_zero_swallow_id(int n);
+#endif
+int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
+void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
 peanokey morton_key(peano1D x, peano1D y, peano1D z, int bits);
@@ -1004,8 +1183,10 @@ integertime gizmo_full_drift_ti(void);
 #ifdef __cplusplus
 }
 #endif
+struct ghost_compact_record;
 void ghost_exchange(double safety_factor);
 void ghost_exchange_hydro(double safety_factor);
+void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec);
 void ghost_exchange_hydro_oneway(double safety_factor);
 struct ghost_exchange_spec_t;
 extern "C" void ghost_exchange_run(const struct ghost_exchange_spec_t *spec);
@@ -1014,7 +1195,19 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+static inline uint32_t gizmo_hash_slot_u32(int x)
+{
+    uint32_t u = (uint32_t) x;
+    u ^= u >> 16;
+    u *= 0x7feb352du;
+    u ^= u >> 15;
+    u *= 0x846ca68bu;
+    u ^= u >> 16;
+    return u;
+}
 const int *ghost_get_send_home_idx(int *count_out);
+int ghost_send_home_lookup_status(int max_cold_send);
+int ghost_send_home_contains(int idx);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
@@ -1057,8 +1250,20 @@ struct ghost_compact_record {
     size_t bytes;                                   /* per ghost */
     void (*pack)(int index, char *dst);
     void (*unpack)(int index, const char *src);
+    int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
+    /* Optional GPU-direct MPI callbacks (active only when gizmo_mpi_gpu_direct_enabled() != 0).
+     *  - prepare_host_pack(): invoked outside OpenMP before any host-pack fallback so deferred GPU exports materialize safely.
+     *  - pack_device(d_slots, d_buf, n, rb): probe with (NULL, NULL, 0, rb); actual call packs n slots into device d_buf,
+     *    fences once before returning 1 so d_buf is ready for GPU-aware MPI_Isend (or returns 0 to fall back to host pack).
+     *  - unpack_device(d_slots, d_buf, n, rb, h_slots, class_id): probe with (NULL, NULL, 0, rb, NULL, -1); drain prior async
+     *    device unpack before MPI_Irecv with (NULL, NULL, -2, rb, NULL, -1); actual call scatters n records from device d_buf
+     *    asynchronously on Kokkos::DefaultExecutionSpace and returns 1 (or 0 to D2H-copy d_buf->rbuf and fall back). */
+    void (*prepare_host_pack)(void);
+    int (*pack_device)(const int *d_slots, char *d_buf, int n, size_t rb);
+    int (*unpack_device)(const int *d_slots, const char *d_buf, int n, size_t rb, const int *h_slots, int class_id);
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
 typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
 /* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
    Caller MUST guarantee pred evaluates identically on sender's home slot and
@@ -1066,6 +1271,59 @@ typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
    so both sides compute matching per-peer counts with zero extra collectives. */
 int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
                                           ghost_slot_predicate_fn pred, const void *ctx);
+/* Pre-bucketed power-of-two stride refresh plan: built once per subcycle step with a single
+   collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
+   per-substep MPI_Allreduce or NTask scans. */
+int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
+void ghost_refresh_stride_plan_preupload_device(void);
+int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
+                                                  const int **d_send_slots_out, char **d_send_buf_out,
+                                                  int *tot_send_out);
+/* A successful producer fences the default stream before posting packed sends. */
+int  ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_aborted);
+int  ghost_refresh_stride_plan_has_pending_async(void);
+int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);
+/* Call after synchronizing the default stream that reads the shared receive buffers. */
+void ghost_plan_device_recv_fenced(void);
+int  ghost_refresh_stride_plan_gpu_direct_ready(void);
+void ghost_refresh_stride_plan_clear(void);
+void ghost_refresh_stride_plan_release_all(void);
+/* Unified zero-Allreduce GPU-direct corridor refresh plan (TimeBin/Type-bucketed):
+ *   0 = active gas only (O(N_active) on sub-bin steps), 1 = all gas,
+ *   2 = all ghosts, 3 = inactive gas only (transport_restore_t2). */
+enum {
+    GHOST_CORRIDOR_ACTIVE_GAS   = 0,
+    GHOST_CORRIDOR_ALL_GAS      = 1,
+    GHOST_CORRIDOR_ALL_GHOSTS   = 2,
+    GHOST_CORRIDOR_INACTIVE_GAS = 3
+};
+int  ghost_corridor_plan_build(size_t max_rec_bytes);
+int  ghost_corridor_plan_is_valid(void);
+int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
+void ghost_corridor_plan_clear(void);
+/* Request-driven ghost-exchange wire query (shared by mesh/ghost_exchange.cc & hydro/density_gpu.cc). */
+struct gx_query_t {
+    double pos[3];
+    double h;
+    int    type;       /* for caller diagnostics; predicate uses h_i directly */
+    int    _pad;
+};
+/* GPU-in-HBM helpers for ghost_exchange.cc (implemented in hydro/density_gpu.cc). */
+extern "C" int gizmo_gpu_classify_corridor_slots(const int *send_home_idx, int send_count,
+                                                 int num_local, int num_ghosts,
+                                                 unsigned char *send_cls_out, unsigned char *recv_cls_out,
+                                                 int *bad_out);
+extern "C" int gizmo_gpu_send_list_any_behind(const int *home_idx, int n_slots, integertime t_now, int *any_behind_out);
+extern "C" int gizmo_gpu_fill_iota(int *d_out, int n, int base, bool fence = true);
+extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
+                                                   unsigned int request_mask, double safety_factor,
+                                                   struct gx_query_t **queries_out, int *n_queries_out,
+                                                   int *q_bad_out);
+/* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
+int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
+                            const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);
+int  hydro_evaluate_gpu_last_call_had_wakeup(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
@@ -1125,6 +1383,7 @@ void begrun(void);
 void check_omega(void);
 void compute_global_quantities_of_system(void);
 void star_formation_parent_routine(void);
+int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **candidates_out, int *n_candidates_out);
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
 void grain_promotion_parent_routine(void);
 #endif
@@ -1313,7 +1572,6 @@ void thermal_fb_calc(void);
 #ifdef COOL_METAL_LINES_BY_SPECIES
 /*double GetMetalLambda(double, double);*/
 #ifndef CHIMES
-GIZMO_GPU_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z);
 GIZMO_GPU_FUNCTION double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long index_x1y0, long index_x1y1, double dx, double dy, double dz, double mdz);
 void LoadMultiSpeciesTables(void);
 void ReadMultiSpeciesTables(int iT);
@@ -1376,7 +1634,7 @@ void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);
 #endif
 void density(void);
-void do_box_wrapping(void);
+void do_box_wrapping(bool refresh_unchanged_shadow = true);
 void energy_statistics(void);
 void ensure_neighbours(void);
 
@@ -1458,7 +1716,7 @@ long long peek_total_particles_in_input(const char *fname);   /* particle count 
 void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.cc */
 int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0);
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);
@@ -1507,6 +1765,15 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 void        gizmo_collect_controlled_stop(void);
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
+[[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
+void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
+void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
+#endif
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);
 /* Asking the working memory pool whether something will fit, before trying to take it.
@@ -1581,6 +1848,20 @@ double pow(double, double);
 void long_range_init(void);
 void long_range_force(void);
 void pm_init_periodic(void);
+#ifdef PMGRID
+struct GpuPmMesh;
+int gpu_pm_region_extent(double xmin[2][3], double xmax[2][3]);
+int gpu_pm_check_bounds(int grnr, long *count, int *first);
+GpuPmMesh *gpu_pm_mesh_prepare(int grid, int grnr, double scale, int components);
+int gpu_pm_mesh_count(const GpuPmMesh *mesh);
+void gpu_pm_mesh_export(const GpuPmMesh *mesh, void *indices, size_t index_bytes, void *density,
+                        const int *slab_to_task, int *first, int *count);
+void gpu_pm_mesh_readout(const GpuPmMesh *mesh, const void *field, int ncomp, int first_component,
+                         double factor = 1.0, double periodic_potential_factor = 1.0);
+void gpu_pm_mesh_release(GpuPmMesh *mesh);
+int gpu_pm_reset_fields(void);
+int gpu_pm_add_background_accel(double fac);
+#endif
 void pmforce_periodic(int mode, int *typelist);
 void pm_init_regionsize(void);
 void pm_init_nonperiodic(void);
@@ -1641,6 +1922,8 @@ int transport_subcycle_keep_topology(void);
 void transport_subcycle_exchange_fluxes(int transport_sub);
 void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void);
+void transport_subcycle_finish_topology(void);
+const int64_t *transport_subcycle_pair_starts(void);
 #endif
 
 #ifdef RADTRANSFER

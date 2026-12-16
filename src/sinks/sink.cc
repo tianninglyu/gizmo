@@ -39,15 +39,49 @@ void sink_accretion(void)
 {
     if(All.TimeStep == 0.) return; /* no evolution */
     PRINT_STATUS("Sink operations begin...");
-    /* D1/S-SYNC defense-in-depth: force ghost reset at pipeline entry so each
-     * sink GPU loop's import/cleanup cycle re-imports fresh ghosts from home,
-     * ensuring writeback-resolved values (SwallowTime after env, SwallowID
-     * after feed) propagate back to ghost copies before the next loop reads. */
-    if(ghost_get_num_ghosts() > 0) { ghost_exchange_cleanup(); }
-#if defined(SINK_GRAVCAPTURE_NONGAS)
-    long i; for(i = 0; i < NumPart; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
-#endif
+    /* D1/S-SYNC defense-in-depth: force ghost reset at pipeline entry on every
+     * step (no-op when no pool is live) so each sink GPU loop's import/cleanup
+     * cycle re-imports fresh ghosts from home and downstream layout-changing
+     * callers never see a live pool. */
+    ghost_exchange_cleanup();
     sink_start();              /* allocates and cleans SinkTempInfo struct */
+
+    int any_active_sink_local = (N_active_loc_Sink > 0) ? 1 : 0;
+    int any_active_sink_global = 0;
+    MPI_Allreduce(&any_active_sink_local, &any_active_sink_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(!any_active_sink_global)
+    {
+        /* No rank has an active sink this step: keep active-bin summary totals
+         * zeroed as sink_final_operations() does, skip the O(NumPart) SwallowID
+         * clears and the four empty sink neighbor loops, and run sink_end() so
+         * FdSinks reporting stays identical. */
+        for(int bin = 0; bin < TIMEBINS; bin++)
+        {
+            if(TimeBinActive[bin])
+            {
+                TimeBin_Sink_mass[bin] = 0;
+                TimeBin_Sink_dynamicalmass[bin] = 0;
+                TimeBin_Sink_Mdot[bin] = 0;
+                TimeBin_Sink_Medd[bin] = 0;
+            }
+        }
+        sink_end();
+        PRINT_STATUS(" ..closing sink operations");
+        return;
+    }
+
+#if defined(SINK_GRAVCAPTURE_NONGAS)
+    {
+        const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
+#endif
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
+    }
+#endif
 
     /* this is the PRE-PASS loop.*/
     sink_environment_loop();    /* populates SinkTempInfo based on surrounding gas (sink_environment.c).
@@ -80,7 +114,16 @@ void sink_accretion(void)
     sink_end();            /* frees SinkTempInfo; cleans up */
     PRINT_STATUS(" ..closing sink operations");
 #if defined(SINK_GRAVCAPTURE_NONGAS)
-    for(i = 0; i < NumPart; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+    {
+        const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
+#endif
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
+    }
 #endif
 }
 
@@ -449,6 +492,7 @@ void set_sink_new_mass(int i, int n, double dt)
     if(dm_reservoir < -P[n].Sink_Mass_Reservoir) {dm_reservoir=-P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir=0;} else {P[n].Sink_Mass_Reservoir += dm_reservoir;}
     if(P[n].Sink_Mass_Reservoir<0) {P[n].Sink_Mass_Reservoir=0;}
     if(P[n].Mass<0) {P[n].Mass=0;} if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+    host_walk_shadow_update_particle(n);
     dMSINK_continuous_accretion += dm_reservoir;
 #else // #ifdef SINK_ALPHADISK_ACCRETION
 #if defined(SINK_WIND_SPAWN)
@@ -527,7 +571,7 @@ void set_sink_drag(int i, int n, double dt)
             afac_vel = DMIN(dv_magnitude*UNIT_TIME_IN_MYR , DMAX( DMIN(DMAX(-2.*P[n].Sink_PotentialMinimumOfNeighbors/(P[n].KernelRadius*All.cf_atime*All.cf_atime), 0), 10.*dv_magnitude/dt), afac_vel)); // free-fall-acceleration [checked-to-zero], limited to multiple of actual vel difference in timestep
             fac_vel = afac_vel * dt / dv_magnitude; // rate at which de-celeration/damping occurs
             if(fac_vel > 1.e-4) {fac_vel = 1.-exp(-fac_vel);}
-            {auto dv_df = SinkTempInfo[i].DF_mean_vel * (All.cf_atime * fac_vel); P[n].dp += dv_df * P[n].Mass; P[n].Vel += dv_df;}
+            {auto dv_df = SinkTempInfo[i].DF_mean_vel * (All.cf_atime * fac_vel); P[n].dp += dv_df * P[n].Mass; P[n].Vel += dv_df; host_walk_shadow_update_particle(n);}
         }
     }
 #endif // repositioning algorithm active
@@ -577,7 +621,9 @@ void sink_final_operations(void)
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
 
 #ifdef SINK_REPOSITION_ON_POTMIN
-    for (int n : ActiveParticleList)
+    for (int t_s = 0; t_s < N_active_loc_Sink; t_s++)
+    {
+        int n = (int) SinkTempInfo[t_s].index;
         if(sink_isactive(n))
             if(P[n].Sink_PotentialMinimumOfNeighbors < 0.5 * SINK_MINPOTVALUE_INIT)
             {
@@ -597,9 +643,11 @@ void sink_final_operations(void)
                     if(fac_sink_shift > 1.e-4) {fac_sink_shift = 1.-exp(-fac_sink_shift);} // make sure we can't overshoot by using this smooth interpolation function
                 }
                 P[n].Pos += (P[n].Sink_PotentialMinimumOfNeighborsPos - P[n].Pos) * fac_sink_shift;
+                host_walk_shadow_update_particle(n);
                 gizmo_mark_position_dirty_indices(&n, 1);
                 gravity_note_set_positions(&n, 1);
             }
+    }
 #endif
 
     for(n = 0; n < TIMEBINS; n++) {if(TimeBinActive[n]) {TimeBin_Sink_mass[n] = 0; TimeBin_Sink_dynamicalmass[n] = 0; TimeBin_Sink_Mdot[n] = 0; TimeBin_Sink_Medd[n] = 0;}}
@@ -697,6 +745,7 @@ void sink_final_operations(void)
         if(All.SinkRadiativeEfficiency > 0 && All.SinkRadiativeEfficiency < 1 && P[n].ProtoStellarStage != 7) {radiation_loss = 0;} // negligible radiation loss term unless the object is actually a compact relic
 #endif
         P[n].dp -= P[n].Vel * radiation_loss; P[n].Mass -= radiation_loss; P[n].Sink_Mass -= radiation_loss; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+        host_walk_shadow_update_particle(n);
 
 
 #if defined(SINGLE_STAR_TIMESTEPPING)

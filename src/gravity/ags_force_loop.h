@@ -39,6 +39,7 @@
 
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_loop_runner.h"
+#include "../core/wakeup_sidecar.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 /* NOTE: caller TUs must include "../mesh/kernel.h" before this header
  * (kernel_main / kernel_hinv used by the inline pair body; no include guard). */
@@ -307,7 +308,7 @@ struct AgsForceActiveState {
  * lookup. */
 struct AgsForceDeviceContext : NeighborLoopDeviceContextBase {
     int               *need_wakeup_uvm;    /* UVM, single int; sticky across iters/subgroups */
-    unsigned char     *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView wakeup_dirty;        /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
     CbeRadPacketScratch *cbe_rad_scratch;
     int                  cbe_rad_scratch_capacity;
@@ -338,7 +339,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     const int             j            = neighbor.j;
     struct particle_data &Pj           = *neighbor.neighbor_particle;
     int                  *need_wakeup  = neighbor.need_wakeup;
-    unsigned char        *wakeup_dirty_base = neighbor.wakeup_dirty_base;
+    const WakeupDirtyDeviceView wakeup_dirty = neighbor.wakeup_dirty;
     const AgsForceLocalIn& local       = active.local;
 
     if(!(Pj.Mass > 0) || !(Pj.AGS_KernelRadius > 0)) return;
@@ -480,7 +481,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
             const int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
             if(need_wakeup) Kokkos::atomic_store(need_wakeup, 1);
-            if(wakeup_dirty_base) wakeup_dirty_base[j] = 1;
+            wakeup_sidecar_mark_device(wakeup_dirty, j);
         }
         return;
     }
@@ -509,7 +510,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
             int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
             if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
-            if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
+            wakeup_sidecar_mark_device(wakeup_dirty, j);
         }
     }
 #endif
@@ -528,7 +529,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
                 int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
                 Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
                 if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
-                if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
+                wakeup_sidecar_mark_device(wakeup_dirty, j);
             }
             /* The kick lands on Pj.Vel immediately, mid-loop, so a later pair
              * involving j scatters off the UPDATED velocity. That is required,
@@ -551,7 +552,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     }
 #endif
 
-    (void)P_base; (void)j; (void)need_wakeup; (void)wakeup_dirty_base;  /* may be unused under specific physics combos */
+    (void)P_base; (void)j; (void)need_wakeup; (void)wakeup_dirty;  /* may be unused under specific physics combos */
 }
 
 
@@ -564,6 +565,11 @@ struct AgsForceSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "ags_force";
+#if (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)) || (defined(CBE_INTEGRATOR_OWN_MESH) && (defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)))
+    static constexpr bool writeback_writes_only_own_particle = false; /* coagulation claimant list and CBE step diagnostics append/observe host state serially */
+#else
+    static constexpr bool writeback_writes_only_own_particle = true;  /* apply_active_writeback writes only P[i]'s own fields */
+#endif
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* DM_SIDM reads the live Pj.Vel before its atomic kick, so scatters into one particle depend on their order at the level of the integration error, which is accepted; the RNG is counter-based and order-independent */
 
     /* The pair filter is r <= max(h_i,h_j), with or without SIDM (its
@@ -610,7 +616,7 @@ struct AgsForceSpec {
         int                   j;            /* for flux helpers' (j, P) signature */
         struct particle_data *P_base;       /* = dctx.P */
         int                  *need_wakeup;
-        unsigned char        *wakeup_dirty_base;  /* WakeupDirty sidecar base */
+        WakeupDirtyDeviceView wakeup_dirty;        /* 2-level + queue wakeup dirty sidecar */
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
         CbeRadPacketScratch  *cbe_rad_scratch;
         int                   cbe_rad_scratch_capacity;
@@ -625,6 +631,9 @@ struct AgsForceSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    static constexpr bool writes_neighbour_mass = true;
+#endif
     static constexpr bool writes_neighbour_motion = true;   /* the self-interaction scatter kicks the neighbour */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "ags_force"). */
@@ -659,6 +668,18 @@ struct AgsForceSpec {
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FORALL))) { return 0; }
 #endif
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
+        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
+#endif
+#ifdef CBE_INTEGRATOR_OWN_MESH
+        const volatile int is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(t);
+        if(is_massive_cbe) { return (1 << t); }
+#endif
+#if defined(CBE_INTEGRATOR) && defined(DM_SIDM)
+        if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
+#endif
+
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
         if(!((1 << t) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION))) {
             return ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION;
@@ -679,12 +700,8 @@ struct AgsForceSpec {
         }
 #endif
 
-#ifdef DM_SIDM
+#if !defined(CBE_INTEGRATOR) && defined(DM_SIDM)
         if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
-#endif
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
-        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
 #endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
@@ -850,7 +867,7 @@ struct AgsForceSpec {
         n.j                 = j;
         n.P_base            = dctx.P;
         n.need_wakeup       = dctx.need_wakeup_uvm;
-        n.wakeup_dirty_base = dctx.wakeup_dirty_base;
+        n.wakeup_dirty      = dctx.wakeup_dirty;
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
         n.cbe_rad_scratch   = dctx.cbe_rad_scratch;
         n.cbe_rad_scratch_capacity = dctx.cbe_rad_scratch_capacity;

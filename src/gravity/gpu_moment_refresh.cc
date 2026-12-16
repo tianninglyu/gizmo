@@ -23,8 +23,8 @@
  *   5) norm  : divide mass-weighted sums by mass (or fall back to node
  *              centre if mass==0); set/clear BITFLAG_MULTIPLEPARTICLES.
  *
- * After the kernels finish, gpu_moment_writeback_to_aos (one more kernel) copies the SoA
- * back into Nodes[]/Extnodes[] (mechanical inverse of seed_node_), so
+ * After accumulation, the writeback kernel publishes staged moments to the SoA
+ * and writes Nodes[]/Extnodes[] (mechanical inverse of seed_node_), so
  * the CPU pseudo path (force_exchange_pseudodata +
  * force_treeupdate_pseudos) reads identical AoS values.
  *
@@ -57,15 +57,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <exception>
+#include <string>
 
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_topology_finalize.h"
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
@@ -176,6 +180,8 @@ struct precomputed_t {
  * (gpu_moment_refresh_release).  Removes per-refresh allocator churn. */
 static precomputed_t pre_persist_ = {};
 static int           pre_cap_     = 0;   /* current capacity in particles */
+static int           pre_valid_npart_ = 0;
+static int           pre_valid_flag_  = 0;
 static void precompute_free_(precomputed_t& pre);   /* defined just below */
 
 /* Grow the persistent source-input pool to hold at least N particles (no shrink).
@@ -217,35 +223,30 @@ static void precompute_fill_(int N)
 {
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     precomputed_t& pre = pre_persist_;
-#ifdef RT_USE_GRAVTREE
-    memset(pre.src_lum, 0, (long)N * N_RT_FREQ_BINS * sizeof(MyFloat));
-#ifdef CHIMES_STELLAR_FLUXES
-    memset(pre.src_lum_G0,  0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
-    memset(pre.src_lum_ion, 0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    /* Single OpenMP host pass: compute gated physics via the shared SSOT helper and
+     * write/zero each particle's slice in one pass (avoids a separate serial memset pass
+     * and parallelizes the O(NumPart) scan across host threads). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(N >= 4096)
 #endif
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    memset(pre.bh_lum,   0, (long)N * sizeof(MyFloat));
-    memset(pre.bh_angle, 0, (long)N * sizeof(Vec3<MyFloat>));
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    memset(pre.cr_inject, 0, (long)N * sizeof(MyFloat));
-#endif
-
-    /* Single host pass: gated physics in the shared SSOT helper, then copy ONLY
-     * the active entries into this venue's SharedSpace arrays (already bulk-zeroed
-     * above), matching the legacy per-section write pattern. */
     for(int p = 0; p < N; p++) {
         struct gravtree_source_inputs_t in;
         gravtree_fill_particle_source_inputs(p, P, CellP, &in);
 #ifdef RT_USE_GRAVTREE
         if(in.rt_active) {
-            int kf;
-            for(kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
 #ifdef CHIMES_STELLAR_FLUXES
-            for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
                 pre.src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
                 pre.src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+            }
+#endif
+        } else {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                pre.src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = 0;
+                pre.src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = 0;
             }
 #endif
         }
@@ -254,10 +255,13 @@ static void precompute_fill_(int N)
         if(in.bh_active) {
             pre.bh_lum[p]   = in.bh_lum;
             pre.bh_angle[p] = in.bh_angle;
+        } else {
+            pre.bh_lum[p]   = 0;
+            pre.bh_angle[p] = {0, 0, 0};
         }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-        if(in.cr_inject != 0) {pre.cr_inject[p] = in.cr_inject;}
+        pre.cr_inject[p] = in.cr_inject;
 #endif
     }
 #else
@@ -331,17 +335,17 @@ using MrMemSpace  = MrExSpace::memory_space;
 using MrScrSpace  = Kokkos::AnonymousSpace;
 using MrUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
-/* Whether moment accumulators bind directly to the SharedSpace SoA, without the device scratch pool and the trailing
- * deep_copy: on HIP builds whose memory is host-coherent (MI300A: SharedSpace atomics in coherent HBM, without the MI250X
- * fabric penalty on HIPManaged atomics). Grace-Hopper could take the same path and CPU builds trivially could, but neither
- * has been timed or checked for it, so both keep the staged scratch. */
+/* Host execution and host-coherent HIP can accumulate directly in the shared SoA.
+ * CUDA device execution uses device scratch for managed-atomic safety on sm_100. */
 static inline bool mr_direct_bind_to_soa_(void)
 {
-#if defined(KOKKOS_ENABLE_HIP)   /* MI300A: coherent HBM shared by host and device */
-    /* assumes XNACK on: gfx942:xnack+ code objects do not load with it off, so a run that gets here has it */
-    if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return gizmo_gpu_memory_is_host_coherent() != 0;}
+    if(gizmo_gpu_default_space_is_host()) {return true;}
+#if defined(KOKKOS_ENABLE_HIP)
+    if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {
+        return gizmo_gpu_memory_is_host_coherent() != 0;
+    }
 #endif
-    return false;   /* CUDA (incl. Grace-Hopper) and CPU builds keep the staged scratch until timed and checked there */
+    return false;
 }
 
 /* The scratch is held as UNMANAGED Views over either the SharedSpace SoA directly
@@ -806,11 +810,36 @@ static void mr_normalize_payloads_(const mr_scratch_t& scr, int k, const Vec3<My
  * increments pending[father(k) - tree_base] when father falls within
  * [range_lo, range_hi).  The topnode-subtree variant passes a
  * restricted iteration range + filter. */
+/* Pre-allocated labels for Kokkos launches/fences so host OOM cannot throw while
+ * constructing a temporary std::string and unwind past forcetree.cc's collective stop poll. */
+static const std::string g_lbl_mr_pending_init("mr_pending_init");
+static const std::string g_lbl_mr_zero_payloads("mr_zero_payloads");
+static const std::string g_lbl_mr_part_accum("mr_part_accum");
+static const std::string g_lbl_mr_walk_up("mr_walk_up");
+static const std::string g_lbl_mr_normalize("mr_normalize");
+static const std::string g_lbl_mr_writeback_aos("moment_writeback_to_aos");
+static const std::string g_lbl_mr_fence("mr_moment_refresh_fence");
+static const std::string g_lbl_mr_recover("mr_moment_refresh_recover");
+
+static int mr_handle_exception(const char *stage, const char *detail)
+{
+    try {
+        Kokkos::fence(g_lbl_mr_recover);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90000074, "gpu_moment_refresh: recovery fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    fprintf(stderr, "[gpu_moment_refresh] %s exception on rank %d: %s\n",
+            stage ? stage : "unknown", ThisTask, detail ? detail : "unknown");
+    fflush(stderr);
+    return 1;
+}
+
 static void mr_pending_init_launch_(Kokkos::View<int*, MrMemSpace, MrUnmanaged> pending,
                                      int *father_soa, int tree_base,
                                      int n_iter, int range_lo, int range_hi)
 {
-    Kokkos::parallel_for("mr_pending_init", n_iter, KOKKOS_LAMBDA(int k) {
+    Kokkos::parallel_for(g_lbl_mr_pending_init, n_iter, KOKKOS_LAMBDA(int k) {
         int f = father_soa[k];
         if(f >= range_lo && f < range_hi) {
             Kokkos::atomic_inc(&pending(f - tree_base));
@@ -820,6 +849,8 @@ static void mr_pending_init_launch_(Kokkos::View<int*, MrMemSpace, MrUnmanaged> 
 
 } /* anonymous namespace (moment-refresh helpers) */
 
+static void mr_writeback_to_aos_(int n, bool direct_soa);
+
 /* =================================================================== */
 /*  Main entry: gpu_moment_refresh                                      */
 /* =================================================================== */
@@ -827,8 +858,6 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 {
     (void) active_root_node; /* reserved hook, currently unused */
     if(Numnodestree <= 0) {return 0;}
-    /* Defensive idempotent sync of AllDevice before any device-side All.* read. */
-    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     int n          = Numnodestree;       /* number of internal nodes [0..n) in SoA */
     int tree_base    = All.TreeNodeIndexBase;
@@ -851,9 +880,18 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {printf("gpu_moment_refresh: SoA null\n"); return 1;}
 
-    if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
+    if(precompute_ensure_(N) != 0) {pre_valid_flag_ = 0; pre_valid_npart_ = 0; return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
+    pre_valid_flag_ = 0;
+    pre_valid_npart_ = 0;
     precompute_fill_(N);
-    int *fmirror = father_mirror_ensure_(N);
+    pre_valid_npart_ = N;
+    pre_valid_flag_ = 1;
+    /* Father[] is allocated in GIZMO_KOKKOS_SHARED_SPACE by gpu_father_alloc() and freshly
+     * populated on device by topo_father_main / leaf_chain_fathers.  Read it directly only when
+     * gpu_father_is_shared_ptr(Father) confirms it is that SharedSpace block (excluding host
+     * mymalloc Father arrays such as Subfind's) and N <= All.TreeParticleSlots; otherwise fall
+     * back to father_mirror_ensure_. */
+    int *fmirror = (gpu_father_is_shared_ptr(Father) && N <= All.TreeParticleSlots) ? Father : father_mirror_ensure_(N);
     if(!fmirror) {return 1;}   /* soft bad-stop: persistent pools kept; caller drains at next poll */
 
     /* ---------------- 2. device-local or direct-SoA scratch ------------ */
@@ -882,16 +920,6 @@ extern "C" int gpu_moment_refresh(int active_root_node)
      * and double-count the node. */
     /* Fuse pending=1 initialization into mr_zero_payloads to avoid a separate
      * blocking 2-arg deep_copy launch and its implicit fences. */
-    Kokkos::parallel_for("mr_zero_payloads", n, KOKKOS_LAMBDA(int k) {
-        scr.pending(k) = 1;
-        mr_zero_payloads_(scr, k, bitflags_soa[k]);
-    });
-
-    /* ---------------- Kernel 2: pending counter init ------------------- */
-    mr_pending_init_launch_(scr.pending, father_soa, tree_base, n,
-                             tree_base, tree_base + n);
-
-    /* ---------------- Kernel 3: particle pass -------------------------- */
     double maxKR = All.MaxKernelRadius;
 #ifdef SINK_PHOTONMOMENTUM
     MyFloat       *bh_lum_   = pre_persist_.bh_lum;
@@ -907,7 +935,19 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     MyFloat *cr_inj_ = pre_persist_.cr_inject;
 #endif
-    Kokkos::parallel_for("mr_part_accum", N, KOKKOS_LAMBDA(int i) {
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        Kokkos::parallel_for(g_lbl_mr_zero_payloads, n, KOKKOS_LAMBDA(int k) {
+            scr.pending(k) = 1;
+            mr_zero_payloads_(scr, k, bitflags_soa[k]);
+        });
+
+        /* ---------------- Kernel 2: pending counter init ------------------- */
+        mr_pending_init_launch_(scr.pending, father_soa, tree_base, n,
+                                 tree_base, tree_base + n);
+
+        /* ---------------- Kernel 3: particle pass -------------------------- */
+        Kokkos::parallel_for(g_lbl_mr_part_accum, N, KOKKOS_LAMBDA(int i) {
         int f = fmirror[i];
         if(f < tree_base || f >= tree_base + n) {return;}
         int k = f - tree_base;
@@ -958,107 +998,45 @@ extern "C" int gpu_moment_refresh(int active_root_node)
         moment_accum_add_particle<moment_atomic_ops, MyGravFloat>(mr_ref_(scr, k), ps);
     });
 
-    /* ---------------- Kernel 4: bottom-up walk via father chain -------- */
-    /* The counter hands a node to whichever thread arrives last, and that thread then reads its
-     * children's accumulated payloads with plain loads. The payload adds are atomic, but Kokkos
-     * atomics are relaxed: the decrement orders nothing, so on a device whose caches are not
-     * coherent the winner can read values that predate the losers' contributions. x86 and OpenMP
-     * get the ordering for free from the hardware model, which is why only the device backend
-     * miscounts. Make it explicit: release before signalling a parent, acquire after winning one. */
-    Kokkos::parallel_for("mr_walk_up", n, KOKKOS_LAMBDA(int k0) {
-        if(Kokkos::atomic_fetch_sub(&scr.pending(k0), 1) != 1) {return;}
-        Kokkos::memory_fence();   /* acquire: this node's children are visible before we read them */
-        int curr = k0;
-        while(true) {
-            int f = father_soa[curr];
-            if(f < tree_base || f >= tree_base + n) {return;}
-            int kp = f - tree_base;
-            mr_propagate_to_parent_(scr, curr, kp);
-            Kokkos::memory_fence();   /* release: our contribution lands before the count can hand kp on */
-            int prev = Kokkos::atomic_fetch_sub(&scr.pending(kp), 1);
-            if(prev != 1) {return;}
-            Kokkos::memory_fence();   /* acquire: all of kp's children are visible before the next lap */
-            curr = kp;
-        }
-    });
+        /* ---------------- Kernel 4: bottom-up walk via father chain -------- */
+        /* The counter hands a node to whichever thread arrives last, and that thread then reads its
+         * children's accumulated payloads with plain loads. The payload adds are atomic, but Kokkos
+         * atomics are relaxed: the decrement orders nothing, so on a device whose caches are not
+         * coherent the winner can read values that predate the losers' contributions. x86 and OpenMP
+         * get the ordering for free from the hardware model, which is why only the device backend
+         * miscounts. Make it explicit: release before signalling a parent, acquire after winning one. */
+        Kokkos::parallel_for(g_lbl_mr_walk_up, n, KOKKOS_LAMBDA(int k0) {
+            if(Kokkos::atomic_fetch_sub(&scr.pending(k0), 1) != 1) {return;}
+            Kokkos::memory_fence();   /* acquire: this node's children are visible before we read them */
+            int curr = k0;
+            while(true) {
+                int f = father_soa[curr];
+                if(f < tree_base || f >= tree_base + n) {return;}
+                int kp = f - tree_base;
+                mr_propagate_to_parent_(scr, curr, kp);
+                Kokkos::memory_fence();   /* release: our contribution lands before the count can hand kp on */
+                int prev = Kokkos::atomic_fetch_sub(&scr.pending(kp), 1);
+                if(prev != 1) {return;}
+                Kokkos::memory_fence();   /* acquire: all of kp's children are visible before the next lap */
+                curr = kp;
+            }
+        });
 
-    /* ---------------- Kernel 5: normalize ------------------------------ */
-    Kokkos::parallel_for("mr_normalize", n, KOKKOS_LAMBDA(int k) {
-        mr_normalize_payloads_(scr, k, center_soa[k]);
-    });
+        /* ---------------- Kernel 5: normalize ------------------------------ */
+        Kokkos::parallel_for(g_lbl_mr_normalize, n, KOKKOS_LAMBDA(int k) {
+            mr_normalize_payloads_(scr, k, center_soa[k]);
+        });
 
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("mr_moment_refresh", n);
+        Kokkos::fence(g_lbl_mr_fence);
+    } catch(const std::exception &e) {
+        return mr_handle_exception("mr_moment_refresh", e.what());
+    } catch(...) {
+        return mr_handle_exception("mr_moment_refresh", "unknown");
+    }
+    if(gizmo_gpu_check_last_error("mr_moment_refresh", n) != 0) {return 1;}
 
-    /* ---------------- Bulk deep-copy scratch → SharedSpace SoA -------- */
-    /* Skipped when scr.* is already bound directly over soa->*.
-     * On the staged path, enqueue all scratch -> SharedSpace SoA copies
-     * asynchronously on the default execution space; gpu_moment_writeback_to_aos(n)
-     * immediately below runs in-order on the same default execution space and
-     * fences upon completion. */
-    if(!direct_soa) {
-        using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-        const Kokkos::DefaultExecutionSpace mr_ex;
-        auto cp = [&mr_ex](auto *dst, const auto *src_p, size_t cnt) {
-            using ValT = std::remove_const_t<std::remove_pointer_t<decltype(src_p)>>;
-            Kokkos::deep_copy(mr_ex,
-                              Kokkos::View<ValT*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(dst, cnt),
-                              Kokkos::View<const ValT*, MrMemSpace, UV_unmanaged>(src_p, cnt));
-        };
-
-        cp(soa->mass,    raw_.mass,    (size_t)n);
-        cp(soa->s,       raw_.s,       (size_t)n);
-        cp(soa->node_vs, raw_.vs,      (size_t)n);
-        cp(soa->N_part,  raw_.Npart,   (size_t)n);
-        cp(soa->hmax,    raw_.hmax,    (size_t)n);
-        cp(soa->vmax,    raw_.vmax,    (size_t)n);
-        cp(soa->divVmax, raw_.divVmax, (size_t)n);
-        cp(soa->maxsoft, raw_.maxsoft, (size_t)n);
-        cp(soa->bitflags,raw_.bitflags,(size_t)n);
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-        cp(soa->gasmass, raw_.gasmass, (size_t)n);
-#endif
-#ifdef RT_USE_GRAVTREE
-        cp(soa->stellar_lum, raw_.stellar_lum, (size_t)n * N_RT_FREQ_BINS);
-#ifdef CHIMES_STELLAR_FLUXES
-        cp(soa->chimes_stellar_lum_G0,  raw_.chimes_G0,  (size_t)n * CHIMES_LOCAL_UV_NBINS);
-        cp(soa->chimes_stellar_lum_ion, raw_.chimes_ion, (size_t)n * CHIMES_LOCAL_UV_NBINS);
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-        cp(soa->rt_source_lum_s,  raw_.rt_s,  (size_t)n);
-        cp(soa->rt_source_lum_vs, raw_.rt_vs, (size_t)n);
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-        cp(soa->sink_lum,      raw_.sink_lum,      (size_t)n);
-        cp(soa->sink_lum_grad, raw_.sink_lum_grad, (size_t)n);
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-        cp(soa->cr_injection, raw_.cr_inject, (size_t)n);
-#endif
-#ifdef SINK_CALC_DISTANCES
-        cp(soa->sink_mass, raw_.sink_mass, (size_t)n);
-        cp(soa->sink_pos,  raw_.sink_pos,  (size_t)n);
-#if defined(SINK_NODE_MOTION_TRACKED)
-        cp(soa->N_SINK,    raw_.N_SINK,    (size_t)n);
-        cp(soa->sink_vel,  raw_.sink_vel,  (size_t)n);
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-        cp(soa->sink_acc,  raw_.sink_acc,  (size_t)n);
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-        cp(soa->MaxFeedbackVel, raw_.max_fbvel, (size_t)n);
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-        cp(soa->tidal_tensorps, raw_.tidal, (size_t)n * 6);
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-        cp(soa->mass_dm, raw_.mass_dm, (size_t)n);
-        cp(soa->s_dm,    raw_.s_dm,    (size_t)n);
-        cp(soa->vs_dm,   raw_.vs_dm,   (size_t)n);
-#endif
-    } else {
+#if defined(KOKKOS_ENABLE_HIP)
+    if(direct_soa && !gizmo_gpu_default_space_is_host()) {
         /* First direct call: one copy at the staged path's copy point, so the HIP runtime opens its copy-engine queue before
            the staging streams exist, as on the staged path; otherwise it opens one more (~133 MB host memory per rank).
            1 MiB because small copies (4 KiB and below on MI300A) run as a kernel and open no copy-engine queue. */
@@ -1075,18 +1053,30 @@ extern "C" int gpu_moment_refresh(int active_root_node)
                 endrun(913306);
                 return 1;
             }
-            using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-            Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
-                              Kokkos::View<const int*, MrMemSpace, UV_unmanaged>(wsrc, warmup_elems));
-            Kokkos::fence();
+            int warmup_ok = 1;
+            try {
+                using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
+                                  Kokkos::View<const int*, MrMemSpace, UV_unmanaged>(wsrc, warmup_elems));
+                Kokkos::fence(g_lbl_mr_fence);
+            } catch(const std::exception &e) {
+                (void) mr_handle_exception("mr_queue_warmup", e.what());
+                warmup_ok = 0;
+            } catch(...) {
+                (void) mr_handle_exception("mr_queue_warmup", "unknown");
+                warmup_ok = 0;
+            }
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(wdst);
             Kokkos::kokkos_free<MrMemSpace>(wsrc);
+            if(!warmup_ok) {return 1;}
             queue_warmed = true;
         }
     }
 
-    /* ---------------- AoS write-back ---------------------------------- */
-    gpu_moment_writeback_to_aos(n);
+#endif
+    /* Publish staged moments to SoA and write back to AoS in the same kernel. */
+    mr_writeback_to_aos_(n, direct_soa);
+    if(gizmo_controlled_stop_local_reason()) {return 1;}
 
     /* ---------------- cleanup ----------------------------------------- */
     /* The source-input + Father-mirror pools are persistent (grow-and-keep);
@@ -1107,17 +1097,44 @@ extern "C" void gpu_moment_refresh_release(void)
 {
     precompute_free_(pre_persist_);
     pre_cap_ = 0;
+    pre_valid_npart_ = 0;
+    pre_valid_flag_ = 0;
     if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
     fmirror_cap_ = 0;
     mr_rawpool_free_();
     raw_cap_ = 0;
 }
 
+extern "C" struct gpu_moment_refresh_precomputed_view_t gpu_moment_refresh_precomputed_view(void)
+{
+    struct gpu_moment_refresh_precomputed_view_t v = {};
+    if(!pre_valid_flag_) {return v;}
+    v.npart = pre_valid_npart_;
+    v.valid = 1;
+#ifdef RT_USE_GRAVTREE
+    v.src_lum = pre_persist_.src_lum;
+    if(v.npart > 0 && !v.src_lum) {v.valid = 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+    v.src_lum_G0  = pre_persist_.src_lum_G0;
+    v.src_lum_ion = pre_persist_.src_lum_ion;
+    if(v.npart > 0 && (!v.src_lum_G0 || !v.src_lum_ion)) {v.valid = 0;}
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    v.bh_lum   = pre_persist_.bh_lum;
+    v.bh_angle = pre_persist_.bh_angle;
+    if(v.npart > 0 && (!v.bh_lum || !v.bh_angle)) {v.valid = 0;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    v.cr_inject = pre_persist_.cr_inject;
+    if(v.npart > 0 && !v.cr_inject) {v.valid = 0;}
+#endif
+    return v;
+}
+
 /* =================================================================== */
-/* Bulk SoA → Nodes[]/Extnodes[] AoS write-back, so the CPU pseudo     */
-/* path and the host readers of the node records pick up the new       */
-/* moments.  One kernel over the local nodes (threaded on the host in  */
-/* builds without a GPU).  Callers fence the SoA writes before this.   */
+/* Publish staged moments and update Nodes[]/Extnodes[] for the CPU     */
+/* pseudo path and other host readers. One kernel over the local nodes. */
 /* =================================================================== */
 /* One node of the SoA -> AoS write-back: copies and casts only.  nodes/extnodes are the unshifted arrays
  * (Nodes_base, Extnodes_base), so k is both the SoA and the array index. */
@@ -1218,16 +1235,101 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
 #endif
 }
 
-extern "C" void gpu_moment_writeback_to_aos(int n)
+KOKKOS_INLINE_FUNCTION static void mr_store_accumulated_node_(const struct gpu_gravity_tree_soa_t &soa,
+                                                              const mr_rawpool_t &raw, int k)
+{
+    soa.mass[k] = raw.mass[k];
+    soa.s[k] = raw.s[k];
+    soa.node_vs[k] = raw.vs[k];
+    soa.N_part[k] = raw.Npart[k];
+    soa.hmax[k] = raw.hmax[k];
+    soa.vmax[k] = raw.vmax[k];
+    soa.divVmax[k] = raw.divVmax[k];
+    soa.maxsoft[k] = raw.maxsoft[k];
+    soa.bitflags[k] = raw.bitflags[k];
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    soa.gasmass[k] = raw.gasmass[k];
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
+        const size_t i = (size_t) k * N_RT_FREQ_BINS + b;
+        soa.stellar_lum[i] = raw.stellar_lum[i];
+    }
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+        const size_t i = (size_t) k * CHIMES_LOCAL_UV_NBINS + b;
+        soa.chimes_stellar_lum_G0[i] = raw.chimes_G0[i];
+        soa.chimes_stellar_lum_ion[i] = raw.chimes_ion[i];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    soa.rt_source_lum_s[k] = raw.rt_s[k];
+    soa.rt_source_lum_vs[k] = raw.rt_vs[k];
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    soa.sink_lum[k] = raw.sink_lum[k];
+    soa.sink_lum_grad[k] = raw.sink_lum_grad[k];
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    soa.cr_injection[k] = raw.cr_inject[k];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    soa.sink_mass[k] = raw.sink_mass[k];
+    soa.sink_pos[k] = raw.sink_pos[k];
+#if defined(SINK_NODE_MOTION_TRACKED)
+    soa.N_SINK[k] = raw.N_SINK[k];
+    soa.sink_vel[k] = raw.sink_vel[k];
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    soa.sink_acc[k] = raw.sink_acc[k];
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    soa.MaxFeedbackVel[k] = raw.max_fbvel[k];
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int b = 0; b < 6; b++) {
+        const size_t i = (size_t) k * 6 + b;
+        soa.tidal_tensorps[i] = raw.tidal[i];
+    }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    soa.mass_dm[k] = raw.mass_dm[k];
+    soa.s_dm[k] = raw.s_dm[k];
+    soa.vs_dm[k] = raw.vs_dm[k];
+#endif
+}
+
+static void mr_writeback_to_aos_(int n, bool direct_soa)
 {
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || n <= 0) {return;}
     const struct gpu_gravity_tree_soa_t soa_v = *soa;
+    const mr_rawpool_t raw = direct_soa ? mr_rawpool_t{} : raw_;
     struct NODE *nodes = Nodes_base;
     struct extNODE *extnodes = Extnodes_base;
-    Kokkos::parallel_for("moment_writeback_to_aos", n, KOKKOS_LAMBDA(int k) {mr_writeback_node_(soa_v, nodes, extnodes, k);});
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("moment_writeback_to_aos", n);
+    try {
+        Kokkos::parallel_for(g_lbl_mr_writeback_aos, n, KOKKOS_LAMBDA(int k) {
+            if(!direct_soa) {mr_store_accumulated_node_(soa_v, raw, k);}
+            mr_writeback_node_(soa_v, nodes, extnodes, k);
+        });
+        Kokkos::fence(g_lbl_mr_fence);
+    } catch(const std::exception &e) {
+        (void) mr_handle_exception("moment_writeback_to_aos", e.what());
+        gizmo_request_controlled_stop(90000068, "gpu_moment_writeback_to_aos: Kokkos launch/fence exception",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    } catch(...) {
+        (void) mr_handle_exception("moment_writeback_to_aos", "unknown");
+        gizmo_request_controlled_stop(90000068, "gpu_moment_writeback_to_aos: Kokkos launch/fence exception",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    (void) gizmo_gpu_check_last_error("moment_writeback_to_aos", n);
 }
 
-
+extern "C" void gpu_moment_writeback_to_aos(int n)
+{
+    mr_writeback_to_aos_(n, true);
+}

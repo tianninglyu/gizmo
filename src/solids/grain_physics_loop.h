@@ -93,6 +93,9 @@ struct GrainBackrxSpec {
     /* GasOnly: all j-neighbors are Type==0 gas. */
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = true;
+#if defined(CBE_DUST_PHASE_TRANSFER) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
+    static constexpr bool writes_neighbour_mass = true;
+#endif
     static constexpr bool writes_neighbour_motion = true;   /* the grain back-reaction kicks the gas */
     static constexpr bool          uses_ghost_write_detector = false;
 
@@ -144,6 +147,13 @@ struct GrainBackrxSpec {
         a.local.Pos                 = Pi.Pos;
         a.local.KernelRadius        = Pi.KernelRadius;
         a.local.Grain_DeltaMomentum = Pi.Grain_DeltaMomentum;
+#ifdef CBE_DUST_PHASE_TRANSFER
+        const volatile int cbe_phase_source=CBE_INTEGRATOR_MASSIVE_DOES_TYPE(Pi.Type) && IS_DUST_GRAIN(Pi.Type);
+        a.local.cbe_phase_source=cbe_phase_source;
+        a.local.Grain_PhaseMass = Pi.Grain_PhaseMass;
+        a.local.Grain_PhaseMomentum = Pi.Grain_PhaseMomentum;
+        a.local.Grain_PhaseKineticEnergy = Pi.Grain_PhaseKineticEnergy;
+#endif
         a.local.Gas_Density         = Pi.Gas_Density;
         a.local.Grain_AccelTimeMin  = Pi.Grain_AccelTimeMin;
 #if defined(CBE_INTEGRATOR_DUST)
