@@ -375,6 +375,10 @@ void begrun(void)
 #if defined(COOL_METAL_LINES_BY_SPECIES) && !defined(CHIMES)
       if(!All.ComovingIntegrationOn) {All.SpeciesTableInUse = all.SpeciesTableInUse;}
 #endif
+#ifdef GALSF_SN_PREDRIVE
+      All.PreSNCritPhysDensity = all.PreSNCritPhysDensity;
+      All.PreSNSfEffPerFreeFall = all.PreSNSfEffPerFreeFall;
+#endif
 #ifdef GALSF_FB_THERMAL
       All.ThermalFBDelayMyr = all.ThermalFBDelayMyr;
 #endif
@@ -2955,6 +2959,14 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.RadiationBackgroundRedshift;
         id[nt++] = REAL;
 #endif
+#ifdef GALSF_SN_PREDRIVE
+        strcpy(tag[nt], "PreSNCritPhysDensity");
+        addr[nt] = &All.PreSNCritPhysDensity;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "PreSNSfEffPerFreeFall");
+        addr[nt] = &All.PreSNSfEffPerFreeFall;
+        id[nt++] = REAL;
+#endif
 #ifdef GALSF_FB_THERMAL
         strcpy(tag[nt], "ThermalFBDelayMyr");
         addr[nt] = &All.ThermalFBDelayMyr;
@@ -3581,6 +3593,10 @@ void read_parameter_file(char *fname)
 #if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
                 if(strcmp("CoolingRedshift",tag[i])==0 || strcmp("Redshift_RT_Background",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming z=0 background radiation field \n",tag[i],alternate_tag[i]); continue;}
 #endif
+#ifdef GALSF_SN_PREDRIVE
+                if(strcmp("PreSNCritPhysDensity", tag[i]) == 0) {All.PreSNCritPhysDensity = 0.1; continue;}
+                if(strcmp("PreSNSfEffPerFreeFall", tag[i]) == 0) {All.PreSNSfEffPerFreeFall = 0.002; continue;}
+#endif
 #ifdef GALSF_FB_THERMAL
                 if(strcmp("ThermalFBDelayMyr",tag[i])==0) {All.ThermalFBDelayMyr=5.; continue;}
 #endif
@@ -3670,6 +3686,12 @@ void read_parameter_file(char *fname)
 #if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
         if(!isfinite(All.RadiationBackgroundRedshift) || All.RadiationBackgroundRedshift < 0)
         {printf("CoolingRedshift must be finite and nonnegative.\n"); errorFlag = 1;}
+#endif
+#ifdef GALSF_SN_PREDRIVE
+        if(!isfinite(All.PreSNCritPhysDensity) || All.PreSNCritPhysDensity < 0)
+        {printf("PreSNCritPhysDensity must be finite and nonnegative.\n"); errorFlag = 1;}
+        if(!isfinite(All.PreSNSfEffPerFreeFall) || All.PreSNSfEffPerFreeFall < 0)
+        {printf("PreSNSfEffPerFreeFall must be finite and nonnegative.\n"); errorFlag = 1;}
 #endif
 #ifdef GALSF_FB_THERMAL
         if(!isfinite(All.ThermalFBDelayMyr) || All.ThermalFBDelayMyr < 0)

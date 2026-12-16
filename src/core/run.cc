@@ -709,11 +709,11 @@ static void apply_sn_predriving()
     {
         if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
         const double rho = CellP[i].Density * UNIT_DENSITY_IN_CGS;
-        if(rho * HYDROGEN_MASSFRAC / PROTONMASS_CGS <= 0.1) {continue;}
+        if(rho * HYDROGEN_MASSFRAC / PROTONMASS_CGS <= All.PreSNCritPhysDensity) {continue;}
         const double dt = get_particle_timestep_in_physical(i, P) * UNIT_TIME_IN_CGS;
         if(dt <= 0) {continue;}
         const double tff = sqrt(3. * M_PI / (32. * GRAVITY_G_CGS * rho));
-        const double expected = 0.002 * (P[i].Mass * UNIT_MASS_IN_SOLAR / 100.) * dt / tff;
+        const double expected = All.PreSNSfEffPerFreeFall * (P[i].Mass * UNIT_MASS_IN_SOLAR / 100.) * dt / tff;
         const uint64_t events = gizmo_gpu_rand_poisson(particle_event_rng_key(i), counter, expected);
         local[0] += expected;
         local[1] += events;

@@ -392,6 +392,10 @@ struct global_data_all_processes
 #if defined(COOLING) || defined(RT_ISRF_BACKGROUND)
     double RadiationBackgroundRedshift;
 #endif
+#ifdef GALSF_SN_PREDRIVE
+    double PreSNCritPhysDensity;
+    double PreSNSfEffPerFreeFall;
+#endif
 #ifdef GALSF_FB_THERMAL
     double ThermalFBDelayMyr;
 #endif

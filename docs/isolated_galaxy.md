@@ -59,9 +59,24 @@ For a separate preparation phase, choose its duration with TimeMax,
 then rebuild without GALSF_SN_PREDRIVE and use the prepared snapshot as
 fresh initial conditions. Continue native restarts with the same build.
 
-After any cooling and before star formation, each active gas element with hydrogen number density
-strictly above 0.1 cm^-3 draws an event count with mean
-0.002 (m_gas / 100 Msun) dt / t_ff, where t_ff = sqrt(3 pi / (32 G rho)).
+The parameter file accepts two optional settings when GALSF_SN_PREDRIVE
+is enabled. These are the defaults.
+
+```text
+PreSNCritPhysDensity 0.1
+PreSNSfEffPerFreeFall 0.002
+```
+
+Both values must be finite and nonnegative. PreSNCritPhysDensity is the
+hydrogen number density threshold in cm^-3. PreSNSfEffPerFreeFall is
+the dimensionless pseudo-SFR efficiency per free-fall time (0.002 means
+0.2%). Set it to zero to turn off pre-driving. These settings are read
+again on restart and are independent of CritPhysDensity and SfEffPerFreeFall.
+
+After any cooling and before star formation, each active gas element with
+hydrogen number density strictly above PreSNCritPhysDensity draws an event
+count with mean PreSNSfEffPerFreeFall (m_gas / 100 Msun) dt / t_ff,
+where t_ff = sqrt(3 pi / (32 G rho)).
 The standard GIZMO Poisson sampler uses a Gaussian approximation for
 means of 30 or more. Each event adds 1e51 erg to that element alone,
 with no ejecta, metals or direct momentum. Heating therefore depends on
