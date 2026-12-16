@@ -10,6 +10,12 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef GALSF_SN_PREDRIVE
+#include "../declarations/gpu_rng.h"
+#if FIRE_PHYSICS_DEFAULTS != 3 || defined(GALSF_FB_THERMAL) || defined(RANDOM_DISK_SN)
+#error "GALSF_SN_PREDRIVE requires FIRE-3 without additional SN drivers"
+#endif
+#endif
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
@@ -694,6 +700,43 @@ void set_non_standard_physics_for_current_time(void)
 
 
 
+#ifdef GALSF_SN_PREDRIVE
+// Sample the pseudo-SFR over each active gas element's completed physical step.
+static void apply_sn_predriving()
+{
+    if(All.Ti_Current == 0) {return;} // no completed gas step at initialization
+    static constexpr uint64_t salt = gizmo_loop_rng_salt("isolated_sn_predrive");
+    const uint64_t counter = gizmo_rng_event_counter(salt, (uint64_t)All.Ti_Current, 0);
+    double local[2] = {}, total[2] = {};
+    for(int i : ActiveParticleList)
+    {
+        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+        const double rho = CellP[i].Density * UNIT_DENSITY_IN_CGS;
+        if(rho * HYDROGEN_MASSFRAC / PROTONMASS_CGS <= 0.1) {continue;}
+        const double dt = get_particle_timestep_in_physical(i, P) * UNIT_TIME_IN_CGS;
+        if(dt <= 0) {continue;}
+        const double tff = sqrt(3. * M_PI / (32. * GRAVITY_G_CGS * rho));
+        const double expected = 0.002 * (P[i].Mass * UNIT_MASS_IN_SOLAR / 100.) * dt / tff;
+        const uint64_t events = gizmo_gpu_rand_poisson(particle_event_rng_key(i), counter, expected);
+        local[0] += expected;
+        local[1] += events;
+        if(!events) {continue;}
+
+        const double du = events * (1.e51 / UNIT_ENERGY_IN_CGS) / P[i].Mass;
+        CellP[i].InternalEnergy += du;
+        CellP[i].InternalEnergyPred += du;
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+        CellP[i].MaxSignalVel = DMAX(CellP[i].MaxSignalVel, 2. * CellP[i].effective_soundspeed());
+    }
+    MPI_Reduce(local, total, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && total[0] > 0)
+    {
+        printf("SN_PREDRIVE time=%.16g expected=%.10g events=%.0f injected_erg=%.10g\n",
+               All.Time, total[0], total[1], total[1] * 1.e51);
+    }
+}
+#endif
+
 void calculate_non_standard_physics(void)
 {
 #ifdef PARTICLE_EXCISION
@@ -892,7 +935,9 @@ void calculate_non_standard_physics(void)
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
     grain_promotion_parent_routine();
 #endif
-#ifdef GALSF /* star/sink particle formation */
+#ifdef GALSF_SN_PREDRIVE
+    apply_sn_predriving(); // after cooling, before selection of the next timestep
+#elif defined(GALSF) /* star/sink particle formation */
     star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
 #endif

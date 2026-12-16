@@ -768,6 +768,9 @@ void begrun(void)
 #endif
 
 
+#ifdef GALSF_SN_PREDRIVE
+  if(All.ComovingIntegrationOn) {gizmo_fatal_fast_exit(1, "GALSF_SN_PREDRIVE requires ComovingIntegrationOn 0");}
+#endif
   if(All.ComovingIntegrationOn) {init_drift_table();}
 
   if(RestartFlag == 2)

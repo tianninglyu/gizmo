@@ -191,6 +191,9 @@ double return_probability_of_this_forming_sink_from_seed_model(int i)
 /* Routine to actually determine the SFR assigned to an individual gas particle at each time. i is the index. mode is normal [0] or for snapshot output [1], where the latter is included to make sure certain flags dont give misleading outputs */
 double get_starformation_rate(int i, int mode)
 {
+#ifdef GALSF_SN_PREDRIVE
+    return 0; // snapshots report actual star formation, not the pseudo-SFR
+#endif
     double rateOfSF,tsfr,y; y=0; int flag=1, j, k; /* flag to proceed to SFR calc */
     if(P[i].Mass <= 0 || CellP[i].Density <= 0) {flag=0;} /* zero-mass elements [for deletion] not eligible for SF */
 #ifdef GALSF_SUBGRID_WINDS
