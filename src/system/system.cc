@@ -264,11 +264,20 @@ static void report_memory_only_numa_kb(long long *total_kb, long long *free_kb)
   static unsigned char has_mem[MAX_NUMA], has_cpu[MAX_NUMA];
   *total_kb = 0; *free_kb = 0;
   if(!read_numa_node_list("/sys/devices/system/node/has_memory", has_mem, MAX_NUMA)) {return;}
-  if(!read_numa_node_list("/sys/devices/system/node/has_cpu", has_cpu, MAX_NUMA)) {return;}
+  read_numa_node_list("/sys/devices/system/node/has_cpu", has_cpu, MAX_NUMA);
   for(int n = 0; n < MAX_NUMA; n++)
     {
       if(!has_mem[n] || has_cpu[n]) {continue;}
       char path[128], buf[256];
+      /* Some CPU clusters expose an empty has_cpu list even though their NUMA nodes
+         have CPUs. Require an explicitly empty per-node CPU list before treating
+         memory as GPU HBM. An unknown CPU topology must not subtract host RAM. */
+      snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", n);
+      FILE *cpus = fopen(path, "r");
+      if(!cpus) {continue;}
+      const int cpu_list_read = (fgets(buf, sizeof(buf), cpus) == buf);
+      fclose(cpus);
+      if(!cpu_list_read || buf[strspn(buf, " \t\r\n")] != '\0') {continue;}
       snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
       FILE *m = fopen(path, "r");
       if(!m) {continue;}
