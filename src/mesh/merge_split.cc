@@ -706,6 +706,37 @@ void merge_and_split_particles(void)
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
                     if (do_allow_merger && (P[i].Type == 0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {do_allow_merger = 0;} /* never merge two materials (gas into a solid, iron into rock) */
 #endif
+                    if (do_allow_merger && (P[i].Type == 0) && (P[j].Type == 0)) {
+                        /* Never merge a short-timestep or hot/fast gas cell i into a much longer-timestep survivor j.
+                           merge_and_split_particles() runs inside domain decomposition BEFORE hydro_force() and
+                           do_second_halfstep_kick(). If j is active on this step (e.g. an all-active PM step) with
+                           dt_j >> dt_i, depositing i's thermal + COM kinetic energy into j spikes j's pressure while
+                           P[j].TimeBin stays at dt_j; hydro_force() + kick2 then integrate the blast across j and its
+                           bin_j neighbors over dt_j/2, violating CFL by dt_j/dt_i and creating unphysical energy
+                           scaling as (dt_j/dt_i)^2. Even for an inactive j, deferring until j wakes to a matched bin
+                           avoids mid-step pressure jumps. Wake an inactive vetoed target so it steps down promptly. */
+                        int veto_timestep = (P[j].TimeBin > P[i].TimeBin + 2);
+                        if (!veto_timestep && (P[j].KernelRadius > 0)) {
+                            const double mtot_c = P[i].Mass + P[j].Mass;
+                            const double wi_c = P[i].Mass / mtot_c, wj_c = 1.0 - wi_c;
+                            Vec3<MyDouble> dv_c = P[i].Vel - P[j].Vel;
+                            NGB_SHEARBOX_BOUNDARY_VELCORR_(P[i].Pos, P[j].Pos, dv_c, -1);
+                            const double dv2_phys = dv_c.norm_sq() * All.cf_a2inv;
+                            const double u_post = wj_c * CellP[j].InternalEnergyPred + wi_c * CellP[i].InternalEnergyPred
+                                                + 0.5 * wi_c * wj_c * dv2_phys;
+                            const double gam_c = DMAX((double)CellP[j].Gamma, 1.001);
+                            const double cs_post = sqrt(DMAX(0.0, gam_c * (gam_c - 1.0) * u_post));
+                            const double dtj_phys = get_particle_timestep_in_physical(j, P);
+                            const double hj_phys = P[j].KernelRadius * All.cf_atime;
+                            if (dtj_phys * (cs_post + sqrt(dv2_phys)) > 1.5 * hj_phys) {veto_timestep = 1;}
+                        }
+                        if (veto_timestep) {
+                            do_allow_merger = 0;
+                            if (!TimeBinActive[P[j].TimeBin]) {
+                                P[j].wakeup = -1; wakeup_sidecar_mark(j); NeedToWakeupParticles_local = 1;
+                            }
+                        }
+                    }
                     if (do_allow_merger) {threshold_val=m_eff; target_for_merger=j;}
                 }
                 if (target_for_merger >= 0) {
