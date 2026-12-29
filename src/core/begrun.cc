@@ -2185,7 +2185,7 @@ void read_parameter_file(char *fname)
 #endif
 #endif
 
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
         strcpy(tag[nt], "SNeIIEnergyFrac");
         strcpy(alternate_tag[nt], "SNe_Energy_Renormalization");
         addr[nt] = &All.SNe_Energy_Renormalization;
@@ -3799,7 +3799,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("PhotodestructionScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_PhotodestructionScaling); continue;}
 #endif
 #endif
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
                 if(strcmp("SNeIIEnergyFrac",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.SNe_Energy_Renormalization); continue;}
                 if(strcmp("GasReturnFraction",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.StellarMassLoss_Rate_Renormalization); continue;}
                 if(strcmp("GasReturnEnergy",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to standard stellar-evolution-defaults (=%g) \n",tag[i],alternate_tag[i],All.StellarMassLoss_Energy_Renormalization); continue;}

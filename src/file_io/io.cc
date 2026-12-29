@@ -6389,7 +6389,7 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
 #endif
 #endif
 
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "SNe_Energy_Normalization_FromSSP", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.SNe_Energy_Renormalization); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "StellarMassLoss_Rate_Normalization_FromSSP", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
