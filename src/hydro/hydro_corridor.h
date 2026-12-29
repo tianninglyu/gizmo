@@ -218,6 +218,12 @@ struct gpu_neighbor_list_t;
 bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_t **offsets, const int **neighbors,
                                      const struct gpu_neighbor_list_t **device);
 
+/* Return the ghost-pool import epoch that the published corridor CSR was built from
+ * (0 if no corridor CSR view is currently published). Consumers that cache CSR arrays
+ * across corridor ghost refreshes can compare this epoch before and after each refresh
+ * to detect a fail-closed rebuild + republish. */
+unsigned long long gizmo_hydro_corridor_pool_epoch(void);
+
 /* Tear down the corridor at the end of hydro work for this step. Resets
  * the mode to UNSET so any unexpected read between steps is detectable.
  * Also clears the corridor's file-static external_csr view (does NOT
@@ -239,7 +245,9 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
 #if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
-    !defined(TURB_DIFF_DYNAMIC) && \
+    !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \
+    !defined(HYDRO_EXACT_FACE_CLOSURE) && \
+    !defined(HYDRO_SHIFTED_FACE_CENTROID) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
@@ -354,6 +362,17 @@ struct corridor_import_payload {
 #endif
 #ifdef TURB_DIFFUSION
     decltype(gas_cell_data::TD_DiffCoeff) TD_DiffCoeff;
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    decltype(gas_cell_data::Norm_hat) Norm_hat;
+    decltype(gas_cell_data::Velocity_bar) Velocity_bar;
+    decltype(gas_cell_data::Velocity_hat) Velocity_hat;
+    decltype(gas_cell_data::Dynamic_numerator) Dynamic_numerator;
+    decltype(gas_cell_data::Dynamic_denominator) Dynamic_denominator;
+    decltype(gas_cell_data::FilterWidth_bar) FilterWidth_bar;
+    decltype(gas_cell_data::TD_DynDiffCoeff) TD_DynDiffCoeff;
+    decltype(gas_cell_data::MagShear_bar) MagShear_bar;
+    decltype(gas_cell_data::VelShear_bar) VelShear_bar;
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     decltype(gas_cell_data::Kappa_Conduction) Kappa_Conduction;
@@ -528,6 +547,17 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
 #ifdef TURB_DIFFUSION
     dst.TD_DiffCoeff = c.TD_DiffCoeff;
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+    dst.Norm_hat            = c.Norm_hat;
+    dst.Velocity_bar        = c.Velocity_bar;
+    dst.Velocity_hat        = c.Velocity_hat;
+    dst.Dynamic_numerator   = c.Dynamic_numerator;
+    dst.Dynamic_denominator = c.Dynamic_denominator;
+    dst.FilterWidth_bar     = c.FilterWidth_bar;
+    dst.TD_DynDiffCoeff     = c.TD_DynDiffCoeff;
+    dst.MagShear_bar        = c.MagShear_bar;
+    dst.VelShear_bar        = c.VelShear_bar;
+#endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     dst.Kappa_Conduction = c.Kappa_Conduction;
 #endif
@@ -701,6 +731,17 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef TURB_DIFFUSION
     c.TD_DiffCoeff = src.TD_DiffCoeff;
 #endif
+#ifdef TURB_DIFF_DYNAMIC
+    c.Norm_hat            = src.Norm_hat;
+    c.Velocity_bar        = src.Velocity_bar;
+    c.Velocity_hat        = src.Velocity_hat;
+    c.Dynamic_numerator   = src.Dynamic_numerator;
+    c.Dynamic_denominator = src.Dynamic_denominator;
+    c.FilterWidth_bar     = src.FilterWidth_bar;
+    c.TD_DynDiffCoeff     = src.TD_DynDiffCoeff;
+    c.MagShear_bar        = src.MagShear_bar;
+    c.VelShear_bar        = src.VelShear_bar;
+#endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     c.Kappa_Conduction = src.Kappa_Conduction;
 #endif
@@ -733,6 +774,13 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     c.ParticleVel = src.ParticleVel;
     c.dMass       = 0;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    c.dHydroMomentum = {};
+    c.dHydroEnergy   = 0;
+#ifdef METALS
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {c.dMetalMass[k] = 0;}
+#endif
+#endif
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
     c.n_e_cell = src.n_e_cell;

@@ -23,6 +23,9 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+#include "../radiation/rt_implicit_schur.h"
+#endif
 
 
 /*! \file run.c
@@ -88,6 +91,16 @@ void gizmo_collect_controlled_stop(void)
     ControlledStop_GlobalCode = global;
 }
 
+#ifdef KETJU_REGULARIZATION
+int gizmo_collect_controlled_stop_and_max(int value)
+{
+    int local[2] = {ControlledStop_LocalCode, value}, global[2] = {0, 0};
+    MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = global[0];
+    return global[1];
+}
+#endif
+
 int         gizmo_controlled_stop_code(void)         { return ControlledStop_GlobalCode; }
 const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_LocalCode != 0) ? ControlledStop_LocalDiag : NULL; }
 
@@ -103,6 +116,12 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 [[noreturn]] void gizmo_clean_exit(int status)
 {
     mg_free_kept_amg_hierarchy(0);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    swept_volume_limiter_free();    /* Kokkos shared space: before Kokkos is finalised */
+#endif
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    rt_implicit_schur_finalize();   /* Kokkos device workspace: before Kokkos is finalised */
+#endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
 #endif
@@ -183,9 +202,33 @@ static void compute_transport_subcycle_count(void)
 }
 #endif
 
+#ifdef HYDRO_DIFFERENTIABLE
+/* Single deterministic forward step used by Revolve checkpoint replay during the reverse sweep.
+ * Mirrors the exact hydro/kick/drift sequence of run() without writing snapshots or logs. */
+static void run_one_diff_replay_step(void)
+{
+    find_timesteps();
+    do_first_halfstep_kick();
+    find_next_sync_point_and_drift(); /* no motion bounds: the tree is that of another state, and is rebuilt below */
+    gpu_step_sidx_invalidate();
+    gizmo_full_drift_to(All.Ti_Current);
+    domain_Decomposition(0, 0, 0, 0); /* on one task too: it wraps the box and follows the domain extent */
+    DomainReconstructFlag = 0;
+    TreeReconstructFlag = 1;
+    gravity_clear_pending_motion_bounds();
+    compute_grav_accelerations();
+    compute_hydro_densities_and_forces();
+    source_reach_map_build_if_due_no_discovery();
+    do_second_halfstep_kick();
+}
+#endif
+
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+    int diff_step_idx = 0;
+#endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
@@ -197,11 +240,17 @@ void run(void)
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_init_and_capture_ic();
+#endif
 #ifdef TRANSPORT_SUBCYCLE
         compute_transport_subcycle_count();
 #endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_initial_forces();
 #endif
         source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef GENERAL_RELATIVITY
@@ -269,6 +318,18 @@ void run(void)
          * current -- not even for the few statements before the poll exits. */
         gizmo_exit_bad_stop_if_requested("run:restart_treebuild");
         if(gizmo_full_drift_ti() == All.Ti_Current) {gpu_gravity_tree_mark_born_current(All.Ti_Current);}
+#ifdef HYDRO_DIFFERENTIABLE
+        if(All.DiffObjectiveMode != 0 || All.DiffAdjointSeedFile[0] != '\0')
+        {
+            if(ThisTask == 0)
+            {
+                printf("HYDRO_DIFFERENTIABLE: RestartFlag == 1 cannot differentiate across a restart boundary "
+                       "(Revolve checkpoints are not persisted in restart files). Run from RestartFlag == 0.\n");
+                fflush(stdout);
+            }
+            endrun(88403);
+        }
+#endif
     }
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     eos_limits_emit(1); /* what startup needed, before any step */
@@ -290,8 +351,17 @@ void run(void)
 #endif
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_run_adjoint_sweep(run_one_diff_replay_step);
+            gizmo_diff_finalize();
+#endif
             break;
         }
+
+        gizmo_particle_storage_adaptive_step((long long)All.NumCurrentTiStep);
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_before_forward_step(diff_step_idx);
+#endif
 
         find_timesteps();		/* find-timesteps */
 
@@ -318,6 +388,9 @@ void run(void)
                        (long long)All.NumCurrentTiStep, All.Time);
                 fflush(stdout);
             }
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             break;
         }
 
@@ -350,6 +423,9 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_before_first_kick();	/* snapshot pre-kick velocities so mid-step snapshots do not start from a full-step half-kick */
+#endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
@@ -377,6 +453,10 @@ void run(void)
                                              * at the desired time.
                                              */
         cpu_charge(CPU_DRIFT, measure_time());
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_advance_to_ti(All.Ti_Current);	/* advance spectral Euler state before tree/gravity so self-gravity sees rho(t_1) */
+        cpu_charge(CPU_HYDCOMPUTE, measure_time());
+#endif
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
              * reads it at the time of the search); the all-types SIDX is
              * released. domain_decomp boundary below triggers the full rebuild
@@ -408,12 +488,52 @@ void run(void)
            global, so folding this in here rather than testing it below costs nothing and keeps one
            flag, reduced once, as the single statement of whether a tree is wanted this step. */
         if(GlobNumForceUpdate > All.TreeRebuild_ActiveFraction * All.TotNumPart) {TreeReconstructFlag_local = 1;}
+#if defined(HYDRO_PSEUDOSPECTRAL) && !defined(SELFGRAVITY_OFF)
+        /* The spectral advance above changed every gas cell's mass; a reused tree would keep node masses
+           from before it, so the gravity tree is rebuilt every step (with synchronous timesteps every
+           particle is active, and the default TreeRebuild_ActiveFraction rebuilds it every step anyway). */
+        TreeReconstructFlag_local = 1;
+#endif
         /* Pick up a rebuild raised since the local copy was taken above. The drift/output in between
            can discard the tree (group finding on a snapshot does), and the reduce below overwrites
            the flag with that older copy, which would leave the reuse branch updating a tree that is
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
         MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
+        /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
+         * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
+         * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
+         * the gravity tree's per-type node opener bands. On a reused (dynamically updated) tree
+         * those bands are stale for the drifted inactive gas, dropping cross-task faces
+         * asymmetrically (ENDRUN 8801). Request a tree rebuild whenever active gas reaches
+         * ActiveFractionForMGSweep so gizmo_full_drift_to() and force_treebuild() bring every gas
+         * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
+         * Allreduce so every input in the outer guard is rank-uniform and steps that already
+         * rebuild (or cannot reach the MG threshold) skip the extra collective. */
+        /* HYDRO_EXACT_FACE_CLOSURE drifts all gas and exchanges it the same way on the steps its global projection runs (hydro_corridor.cc decide_mg_step) */
+        double mg_sweep_frac = 2.0, fc_sweep_frac = 2.0; /* above 1: never */
+#ifdef MHD_MODIFIED_GRADIENT
+        if(All.ActiveFractionForMGSweep <= 1.0) {mg_sweep_frac = All.ActiveFractionForMGSweep;}
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE /* same gate as decide_mg_step, which drifts all gas in every dimension */
+        fc_sweep_frac = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+#endif
+        const double all_gas_sweep_frac = DMIN(mg_sweep_frac, fc_sweep_frac);
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
+        {
+            long long active_gas_loc = 0, active_gas_glob = 0;
+            for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
+            if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
+            else {active_gas_glob = active_gas_loc;}
+            const double active_gas_frac = (double)active_gas_glob / (double)All.TotN_gas;
+            if(active_gas_glob > 0 && (active_gas_frac >= mg_sweep_frac || (active_gas_frac >= fc_sweep_frac && active_gas_glob < (long long)All.TotN_gas))) /* the closure drifts all gas only when some is inactive */
+            {
+                TreeReconstructFlag = 1;
+            }
+        }
+#endif
         /* A particle drifted outside the domain extent needs the full decomposition, which re-measures it.
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
@@ -567,6 +687,10 @@ void run(void)
 
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
         cpu_charge(CPU_KICKS, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_forward_step(diff_step_idx);
+        diff_step_idx++;
+#endif
 
 #if defined(GALSF) && defined(GALSF_FB_MECHANICAL)
         /* mechanical feedback after the closing kick: a step ending here closes with the forces of the gas it was taken in, not with a
@@ -576,14 +700,20 @@ void run(void)
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
         mechanical_fb_this_step = mechanical_fb_this_step && (All.Dt_Since_LastFBCalc_Gyr >= All.Dt_Min_Between_FBCalc_Gyr); /* the cadence decision compute_stellar_feedback made this step */
 #endif
+        LEDGER_STEP("pre_mech_feedback");
         if(mechanical_fb_this_step)
         {
             mechanical_fb_calc_toplevel();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
+#endif
+        LEDGER_STEP("post_mech_feedback"); /* after the finish, which empties a star that leaves nothing */
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
+        LEDGER_STEP("step_end");
 
 #ifdef HERMITE_INTEGRATION // we do a prediction step using the saved "old" pos, accel and jerk from the beginning of the timestep. Then we recompute accel and jerk and do the correction
         do_hermite_prediction();
@@ -643,6 +773,9 @@ void run(void)
                 if(All.ResubmitOn)
                     execute_resubmit_command();
             }
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             return;
         }
 
@@ -799,8 +932,8 @@ void calculate_non_standard_physics(void)
     }
 #endif
 #if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0)))
-#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling it runs in the sub-steps instead, below */
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) && !(defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION))
+    rt_update_chemistry(); /* the ionization states, when no cooling chemistry evolves them (none, or grackle's tables). with subcycled cooling or standalone implicit Schur (without per-direction photoion) it runs in the subcycle block below */
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     if(Flag_FullStep) {rt_write_chemistry_stats();}
 #endif
@@ -808,8 +941,34 @@ void calculate_non_standard_physics(void)
 #endif
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* marks the cells ionised by single stars until the next step */
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
+#if defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    bool rt_implicit_did_cooling = false;
+    bool rt_implicit_did_step = rt_implicit_try_transport_subcycle_step(&rt_implicit_did_cooling);
+    if(rt_implicit_did_step) {
+        /* Release any hydro ghost pool kept alive for TRANSPORT_SUBCYCLE before
+         * rt_source_injection() / star_formation_parent_routine() mutate local layout. */
+        transport_subcycle_finish_topology();
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
+#if defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && defined(OUTPUT_ADDITIONAL_RUNINFO)
+        if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    }
+#else
+    const bool rt_implicit_did_step = false;
+#endif
+    if(!rt_implicit_did_step) {
+#if defined(RADTRANSFER) && defined(RT_IMPLICIT_SCHUR) && defined(RT_IMPLICIT_SCHUR_CORE) && !defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(RT_CHEM_PHOTOION) && (!defined(COOLING) || (defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0))) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+    rt_update_chemistry(); /* standalone implicit Schur declined this step; run native chemistry before subcycle topology build */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+    if(Flag_FullStep) {rt_write_chemistry_stats();}
+#endif
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+#endif
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
        shared symmetric CSR) — AFTER sink accretion / wind spawning / rearrange
        and the RT block above, so nothing mutates the particle array or the
@@ -888,6 +1047,7 @@ void calculate_non_standard_physics(void)
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
     cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
+    } /* end if(!rt_implicit_did_step) */
 #endif
 
 #ifdef NUCLEAR_NETWORK
@@ -896,8 +1056,13 @@ void calculate_non_standard_physics(void)
 #endif
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_IMPLICIT_SCHUR_CORE) && defined(RADTRANSFER)
+    if(!rt_implicit_did_cooling)
+#endif
+    {
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+    }
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
@@ -936,7 +1101,9 @@ void calculate_non_standard_physics(void)
     apply_sn_predriving(); // after cooling, before selection of the next timestep
 #endif
 #ifdef GALSF /* star/sink particle formation */
+    LEDGER_STEP("pre_star_formation");
     star_formation_parent_routine(); // top-level star formation routine (because this involves common particle conversions, want to keep this at end of this subroutine) //
+    LEDGER_STEP("post_star_formation");
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
 #endif
 
@@ -950,6 +1117,9 @@ void calculate_non_standard_physics(void)
 
 void compute_statistics(void)
 {
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    energy_step_trace(); /* work and one reduction only at full syncs */
+#endif
     if((All.Time - All.TimeLastStatistics) >= All.TimeBetStatistics)
     {
         /* Lazy-drift global-read sync: energy_statistics sums predicted state
@@ -1049,7 +1219,20 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        const int ps_midstep_snap = (All.Ti_Current < ti_next_kick_global);
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_prepare_midstep_snapshot(All.Ti_Current, ti_next_kick_global);
+        } else {
+            gizmo_pseudospectral_advance_to_ti(All.Ti_Current); /* advance RK4 pseudospectral state to exact step-end snapshot time */
+        }
+#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        if(ps_midstep_snap) {
+            gizmo_pseudospectral_restore_after_midstep_snapshot();
+        }
+#endif
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
 
@@ -1635,9 +1818,13 @@ void write_cpu_log(void)
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
           {"hII_fb_loop",   {CPU_HIIHEATING, -1}},
+#elif defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+          {"photoion_dir",  {CPU_PHOTOION_PER_DIRECTION, -1}},
 #endif
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
           {"localwindkik",  {CPU_LOCALWIND, -1}},
+#elif defined(GALSF_RESOLVEDISM_RADPRESSURE)
+          {"stella_radp",   {CPU_STELLA_RADPRESSURE, -1}},
 #endif
 #if defined(RADTRANSFER)
           {"rt_nonfluxops", {CPU_RTNONFLUXOPS, -1}},

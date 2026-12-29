@@ -43,6 +43,22 @@ double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_
     return gizmo_gpu_rand_double(particle_event_rng_key(i), gizmo_rng_event_counter(site_salt, event, draw_index));
 }
 
+/* key of a single-star model draw: with GALSF_RESOLVEDISM the identity key, so runs on any rank count share the draws; else the event key */
+uint64_t single_star_draw_rng_key(int i)
+{
+#ifdef GALSF_RESOLVEDISM
+    return gizmo_rng_particle_identity_key(P[i]);
+#else
+    return gizmo_rng_particle_event_key(P[i]);
+#endif
+}
+
+/* particle_random_number on single_star_draw_rng_key */
+double single_star_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index)
+{
+    return gizmo_gpu_rand_double(single_star_draw_rng_key(i), gizmo_rng_event_counter(site_salt, event, draw_index));
+}
+
 /* returns the number of cpu-ticks in seconds that have elapsed. (or the wall-clock time) */
 double my_second(void)
 {
@@ -237,31 +253,48 @@ static int read_numa_node_list(const char *path, unsigned char *mask, int maxnod
   return 1;
 }
 
+/* Return 1 iff path is readable and explicitly empty (whitespace/newlines only — e.g. a GPU HBM-only NUMA node's cpulist). */
+static int numa_cpulist_is_explicitly_empty(const char *path)
+{
+  char buf[256];
+  FILE *fd = fopen(path, "r");
+  if(!fd) {return 0;}
+  int saw_nonspace = 0, read_err = 0;
+  size_t nread;
+  while((nread = fread(buf, 1, sizeof(buf), fd)) > 0)
+    {
+      for(size_t i = 0; i < nread; i++)
+        {
+          const unsigned char c = (unsigned char) buf[i];
+          if(c != ' ' && c != '\t' && c != '\n' && c != '\r') {saw_nonspace = 1; break;}
+        }
+      if(saw_nonspace) {break;}
+    }
+  if(ferror(fd)) {read_err = 1;}
+  fclose(fd);
+  return (!read_err && !saw_nonspace) ? 1 : 0;
+}
+
 /* Memory on this node's MEMORY-ONLY NUMA nodes (nodes with memory and no CPUs), in kB: total and free. On Grace + GPU
    nodes the GPUs' HBM is exposed that way, and /proc/meminfo's MemTotal and MemAvailable include it -- Horizon (GB200):
    2 CPU nodes of 477.5 + 479.2 GB and 4 memory-only nodes of 184 GB, MemTotal 1.69 TiB -- although host allocations
    cannot use it (such a node swaps with its HBM free). The /proc/meminfo readers below subtract it, so they describe
-   host memory. Where every NUMA node has CPUs, or there is no sysfs NUMA information, both are zero and nothing changes. */
+   host memory. Where every NUMA node has CPUs, or there is no sysfs NUMA information, both are zero and nothing changes.
+   Each candidate node's own cpulist is also checked to be readable and explicitly blank, so a blank top-level has_cpu
+   file (seen in some container/cgroup topologies) never causes CPU-bearing host RAM to be subtracted as GPU HBM. */
 static void report_memory_only_numa_kb(long long *total_kb, long long *free_kb)
 {
   enum {MAX_NUMA = 1024};
   static unsigned char has_mem[MAX_NUMA], has_cpu[MAX_NUMA];
   *total_kb = 0; *free_kb = 0;
   if(!read_numa_node_list("/sys/devices/system/node/has_memory", has_mem, MAX_NUMA)) {return;}
-  read_numa_node_list("/sys/devices/system/node/has_cpu", has_cpu, MAX_NUMA);
+  if(!read_numa_node_list("/sys/devices/system/node/has_cpu", has_cpu, MAX_NUMA)) {return;}
   for(int n = 0; n < MAX_NUMA; n++)
     {
       if(!has_mem[n] || has_cpu[n]) {continue;}
       char path[128], buf[256];
-      /* Some CPU clusters expose an empty has_cpu list even though their NUMA nodes
-         have CPUs. Require an explicitly empty per-node CPU list before treating
-         memory as GPU HBM. An unknown CPU topology must not subtract host RAM. */
       snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", n);
-      FILE *cpus = fopen(path, "r");
-      if(!cpus) {continue;}
-      const int cpu_list_read = (fgets(buf, sizeof(buf), cpus) == buf);
-      fclose(cpus);
-      if(!cpu_list_read || buf[strspn(buf, " \t\r\n")] != '\0') {continue;}
+      if(!numa_cpulist_is_explicitly_empty(path)) {continue;}
       snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
       FILE *m = fopen(path, "r");
       if(!m) {continue;}

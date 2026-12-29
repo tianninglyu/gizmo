@@ -48,6 +48,7 @@
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 #include "drift_particle_functions.h"
+#include "predict_functions.h"
 #include "kick_functions.h"
 #include "../mesh/mode_b_local_walker.h"
 
@@ -66,15 +67,21 @@ static size_t  g_drift_need_idx_cap  = 0;
 
 static void gpu_drift_trim_oversized_scratch_(void)
 {
-    if(g_drift_in_idx_dev && g_drift_in_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
-        gizmo_gpu_free_device(g_drift_in_idx_dev);
-        g_drift_in_idx_dev = NULL;
-        g_drift_in_idx_cap = 0;
-    }
-    if(g_drift_need_idx_dev && g_drift_need_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
-        gizmo_gpu_free_device(g_drift_need_idx_dev);
-        g_drift_need_idx_dev = NULL;
-        g_drift_need_idx_cap = 0;
+    if(gizmo_controlled_stop_local_reason() != NULL) {return;}
+    try {
+        if(g_drift_in_idx_dev && g_drift_in_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
+            gizmo_gpu_free_device(g_drift_in_idx_dev);
+            g_drift_in_idx_dev = NULL;
+            g_drift_in_idx_cap = 0;
+        }
+        if(g_drift_need_idx_dev && g_drift_need_idx_cap > DRIFT_DEV_IDX_RETAIN_CAP) {
+            gizmo_gpu_free_device(g_drift_need_idx_dev);
+            g_drift_need_idx_dev = NULL;
+            g_drift_need_idx_cap = 0;
+        }
+    } catch(const std::exception &) {
+        gizmo_request_controlled_stop(7739, "gpu_drift_trim_oversized_scratch_: device free failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 }
 
@@ -382,21 +389,27 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
        && gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx))
     {
         const size_t want = (size_t)n_idx;
-        if(idx != NULL && (g_drift_in_idx_cap < want || !g_drift_in_idx_dev)) {
-            int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_in_idx_dev");
-            if(nb) {
-                if(g_drift_in_idx_dev) {gizmo_gpu_free_device(g_drift_in_idx_dev);}
-                g_drift_in_idx_dev = nb;
-                g_drift_in_idx_cap = want;
+        try {
+            if(idx != NULL && (g_drift_in_idx_cap < want || !g_drift_in_idx_dev)) {
+                int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_in_idx_dev");
+                if(nb) {
+                    if(g_drift_in_idx_dev) {gizmo_gpu_free_device(g_drift_in_idx_dev);}
+                    g_drift_in_idx_dev = nb;
+                    g_drift_in_idx_cap = want;
+                }
             }
-        }
-        if(g_drift_need_idx_cap < want || !g_drift_need_idx_dev) {
-            int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_need_idx_dev");
-            if(nb) {
-                if(g_drift_need_idx_dev) {gizmo_gpu_free_device(g_drift_need_idx_dev);}
-                g_drift_need_idx_dev = nb;
-                g_drift_need_idx_cap = want;
+            if(g_drift_need_idx_cap < want || !g_drift_need_idx_dev) {
+                int *nb = (int *) gizmo_gpu_alloc_device(want * sizeof(int), "drift_need_idx_dev");
+                if(nb) {
+                    if(g_drift_need_idx_dev) {gizmo_gpu_free_device(g_drift_need_idx_dev);}
+                    g_drift_need_idx_dev = nb;
+                    g_drift_need_idx_cap = want;
+                }
             }
+        } catch(const std::exception &) {
+            gizmo_request_controlled_stop(7739, "drift_particles_batch: scratch growth free failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return drift_batch_status_();
         }
         const int in_ok = (idx == NULL) || (g_drift_in_idx_dev && g_drift_in_idx_cap >= want);
         if(in_ok && g_drift_need_idx_dev && g_drift_need_idx_cap >= want) {
@@ -430,8 +443,13 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                 }
                 scan_ok = 1;
             } catch(const std::exception &) {
-                try { exec.fence("drift_compact_err"); }
-                catch(const std::exception &) {}
+                try {
+                    exec.fence("drift_compact_err");
+                } catch(const std::exception &) {
+                    gizmo_fatal_hard_exit_reviewed(90001016,
+                        "drift_particles_batch: compaction recovery fence failed; terminating without reusing/freeing in-flight scratch",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
                 gpu_drift_trim_oversized_scratch_();
                 scan_ok = 0;
             }
@@ -456,8 +474,13 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                                           Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_drift_need_idx_dev, (size_t)n_need));
                         exec.fence("drift_compact_fb");
                     } catch(const std::exception &) {
-                        try { exec.fence("drift_compact_fb_err"); }
-                        catch(const std::exception &) {}
+                        try {
+                            exec.fence("drift_compact_fb_err");
+                        } catch(const std::exception &) {
+                            gizmo_fatal_hard_exit_reviewed(90001018,
+                                "drift_particles_batch: host fallback copy recovery fence failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
                         return 0;
                     }
                     drift_particles_host_(host_need.data(), n_need, time1);
@@ -472,7 +495,6 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                     }
                 }
 
-                GIZMO_GPU_ENSURE_ALL_FRESH();
                 struct EosTableView eos_tables = eos_tables_view();
                 struct DriftKickTableView tables;
                 if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {
@@ -487,11 +509,37 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                 struct gas_cell_data *kc = CellP;
                 const int *kidx = g_drift_need_idx_dev;
                 const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
-                const int n_outside_extent = gizmo_gpu_kernel_launch_count("drift_particles_inplace", n_need, KOKKOS_LAMBDA(int k, int &n_outside) {
-                    const int i = kidx[k];
-                    drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
-                    if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
-                });
+                int n_outside_extent = 0;
+                bool inplace_ok = false;
+                bool inplace_launched = false;
+                try {
+                    GIZMO_GPU_ENSURE_ALL_FRESH();
+                    inplace_launched = true;
+                    n_outside_extent = gizmo_gpu_kernel_launch_count("drift_particles_inplace", n_need, KOKKOS_LAMBDA(int k, int &n_outside) {
+                        const int i = kidx[k];
+                        drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                        if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
+                    });
+                    inplace_ok = true;
+                } catch(const std::exception &) {
+                    try {
+                        exec.fence("drift_inplace_err");
+                    } catch(const std::exception &) {
+                        if(inplace_launched) {
+                            gizmo_fatal_hard_exit_reviewed(90001017,
+                                "drift_particles_batch: in-place drift recovery fence failed with writes in flight",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                    }
+                    gizmo_request_controlled_stop(7739, "drift_particles_batch: in-place drift exception",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                if(!inplace_ok) {
+                    /* Already stopping via controlled stop 7739; skip scratch trim so a throwing
+                     * device-free fence cannot bypass the caller's collective stop poll. */
+                    gpu_particles_arena_invalidate();
+                    return drift_batch_status_();
+                }
                 if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
                 host_walk_shadow_update_device_indices(kidx, n_need);
                 gpu_drift_trim_oversized_scratch_();
@@ -563,6 +611,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         return drift_batch_status_();
     }
 
+    try {
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Built on the host, captured by value: the owners are host globals and a
@@ -717,6 +766,19 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     gpu_particles_arena_invalidate();   /* host P/CellP scattered; arena stale */
     particle_staging_release(&batch);
     return drift_batch_status_();
+    } catch(const std::exception &) {
+        try {
+            Kokkos::fence("drift_batch_err");
+        } catch(const std::exception &) {
+            gizmo_fatal_hard_exit_reviewed(90001019,
+                "drift_particles_batch: GPU dispatch recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(7739, "drift_particles_batch: GPU dispatch exception",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        gpu_particles_arena_invalidate();
+        return drift_batch_status_();
+    }
 }
 
 /* ======================================================================================== */
@@ -757,14 +819,14 @@ struct KickTimeBinActiveCopy {
 
 int gpu_kicks_run(const int *active_list, int n_active, int mode)
 {
-#if (defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) || \
-    defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-    /* On coherent system-memory GPUs, host OpenMP over local DRAM outperforms both
-     * strided C2C in-place kicks and full-struct HBM slab copies; gas-mesh/packet CBE
-     * kicks invoke host-side moment bridges and run on host OpenMP. */
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    /* Gas-mesh/packet CBE kicks invoke host-side moment bridges and run on host OpenMP. */
     (void)active_list; (void)n_active; (void)mode;
     return 0;
 #else
+    /* On coherent host-resident storage, host OpenMP over local DRAM outperforms both
+     * strided C2C in-place kicks and full-struct HBM slab copies. */
+    if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
@@ -790,6 +852,11 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     struct gas_cell_data *kc = CellP;
     const int kmode = mode;
     const bool kregular_closing = (mode != 0);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *ksv_counts = swept_volume_limiter_counts();
+#else
+    unsigned long long *ksv_counts = NULL;
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = nullptr;
@@ -803,7 +870,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
         Kokkos::RangePolicy<>(exec, 0, n_active),
         KOKKOS_LAMBDA(int k) {
             const int i = kidx ? kidx[k] : k;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
             if(!(ktb.active[kp[i].TimeBin] || kp[i].Type == 0)) {return;}
 #endif
             if(kp[i].Mass <= 0) {return;}
@@ -819,7 +886,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
-            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing);
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, ksv_counts);
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
@@ -855,24 +922,30 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 }
 
 #ifdef PMGRID
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
-#if (defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) || \
-    defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
-    (void)n_part; (void)dt_gravkick;
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(STELLAR_DILATION_LOCAL_FRAME)
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 #else
+    if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_part)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
 
     struct particle_data *kp = P;
+    struct gas_cell_data *kc = CellP;
+    KickTimeBinActiveCopy ktb = {};
+    for(int b = 0; b < TIMEBINS; b++) {ktb.active[b] = TimeBinActive[b];}
+    (void)kc; (void)ktb;
     const double kdt = dt_gravkick;
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     int shadow_n = 0;
     HostWalkShadowParticle *shadow_d = host_walk_shadow_writable_ptr(&shadow_n);
 #endif
+    const int kmode = mode;
+    (void)kmode;
     Kokkos::parallel_for(
         "gpu_pm_kick",
         Kokkos::RangePolicy<int>(0, n_part),
@@ -885,6 +958,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
                     for(int k = 0; k < 3; ++k) {shadow_d[i].Vel[k] = kp[i].Vel[k];}
                 }
 #endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+                if((kp[i].Type == 0) && ((kmode == 0) || !ktb.active[kp[i].TimeBin])) {kc[i].ParticleVel += dvel;}
+#endif
                 kp[i].dp += dvel * kp[i].Mass;
             }
         });
@@ -894,9 +970,9 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
 #endif
 }
 #else
-int gpu_pm_kick_run(int n_part, double dt_gravkick)
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode)
 {
-    (void)n_part; (void)dt_gravkick;
+    (void)n_part; (void)dt_gravkick; (void)mode;
     return 0;
 }
 #endif
@@ -961,6 +1037,9 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
                 if(flag == 0) {keep = 1;}
 #ifdef GALSF_FB_TURNOFF_COOLING
                 if(kc[idx].DelayTimeCoolingSNe > 0) {keep = 1;}
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+                if((kc[idx].SingleStarSFCooldown > 0) || kc[idx].SingleStarSpawnBlock) {keep = 1;} /* the cool-down clock and spawn block advance at every density */
 #endif
             }
             d_flags[k] = keep;
@@ -1166,49 +1245,45 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
 {(void)active_list; (void)n_active; if(cands_out) {*cands_out = NULL;} if(n_cands_out) {*n_cands_out = 0;} return 0;}
 #endif
 
-struct NearestGasMinLoc {
-    double r2;
-    int idx;
-};
-
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
 struct NearestGasMinReducer {
     using reducer = NearestGasMinReducer;
-    using value_type = NearestGasMinLoc;
+    using value_type = SinkWindTemplate;
     using result_view_type = Kokkos::View<value_type, Kokkos::HostSpace>;
     value_type *val;
     KOKKOS_INLINE_FUNCTION NearestGasMinReducer(value_type &v) : val(&v) {}
     KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
-        if(src.idx >= 0 && (dst.idx < 0 || src.r2 < dst.r2 || (src.r2 == dst.r2 && src.idx < dst.idx))) {
+        if(src.better_than(dst)) {
             dst = src;
         }
     }
-    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v.r2 = MAX_REAL_NUMBER; v.idx = -1; }
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v = {}; }
     KOKKOS_INLINE_FUNCTION value_type &reference() const { return *val; }
     KOKKOS_INLINE_FUNCTION result_view_type view() const { return result_view_type(val); }
 };
+#endif
 
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out)
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out)
 {
-#ifdef SINK_WIND_SPAWN
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN)
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct particle_data *kp = P;
     const struct gas_cell_data *kc = CellP;
-    NearestGasMinLoc res = {MAX_REAL_NUMBER, -1};
+    SinkWindTemplate res;
     bool ok = false;
     try {
         Kokkos::parallel_reduce("gpu_find_nearest_gas", Kokkos::RangePolicy<>(exec, 0, n_gas),
-                                KOKKOS_LAMBDA(const int j, NearestGasMinLoc &best) {
+                                KOKKOS_LAMBDA(const int j, SinkWindTemplate &best) {
             if(kp[j].Type == 0 && kp[j].Mass > 0 && kc[j].Density > 0 && kc[j].recent_refinement_flag == 0) {
-                const double dx = kp[j].Pos[0] - px, dy = kp[j].Pos[1] - py, dz = kp[j].Pos[2] - pz;
-                const double dx2 = dx * dx + dy * dy + dz * dz;
-                if(best.idx < 0 || dx2 < best.r2 || (dx2 == best.r2 && j < best.idx)) {
-                    best.r2 = dx2;
-                    best.idx = j;
-                }
+                Vec3<double> separation{kp[j].Pos[0] - px, kp[j].Pos[1] - py, kp[j].Pos[2] - pz};
+                nearest_xyz(separation, -1);
+                const SinkWindTemplate candidate{separation.norm_sq(), j, wind_template_id != 0 && kp[j].ID == wind_template_id};
+                if(candidate.better_than(best)) {best = candidate;}
             }
         }, NearestGasMinReducer(res));
         if(!gizmo_gpu_check_last_error("gpu_find_nearest_gas", n_gas, 0)) {
@@ -1220,10 +1295,217 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *
         ok = false;
     }
     if(!ok) {return 0;}
-    *best_j_out = res.idx;
+    *best_j_out = res.index;
     return 1;
 #else
-    (void)px; (void)py; (void)pz; (void)n_gas; (void)best_j_out;
+    (void)px; (void)py; (void)pz; (void)n_gas; (void)wind_template_id; (void)best_j_out;
+    return 0;
+#endif
+}
+
+int gizmo_gpu_do_box_wrapping(void)
+{
+#if defined(BOX_PERIODIC) && !defined(BOX_SHEARING)
+    if(NumPart <= 0 || !P) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(host_walk_shadow_is_populated()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, NumPart)) {return 0;}
+    const Kokkos::DefaultExecutionSpace exec;
+    struct particle_data *kp = P;
+    bool ok = false;
+    bool launched = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        launched = true;
+        Kokkos::parallel_for("gpu_do_box_wrapping", Kokkos::RangePolicy<>(exec, 0, NumPart),
+            KOKKOS_LAMBDA(const int i) {
+                const Vec3<MyDouble> pos_before_wrap = kp[i].Pos;
+                struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(kp[i].Pos);
+#if defined(HERMITE_INTEGRATION)
+                if((1 << kp[i].Type) & HERMITE_INTEGRATION) {kp[i].OldPos += kp[i].Pos - pos_before_wrap;}
+#else
+                (void)pos_before_wrap;
+#endif
+                (void)folds;
+            });
+        exec.fence("gpu_do_box_wrapping");
+        if(!gizmo_gpu_check_last_error("gpu_do_box_wrapping", NumPart, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try {
+            exec.fence("gpu_do_box_wrapping_err");
+        } catch(const std::exception &) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90001013,
+                    "gizmo_gpu_do_box_wrapping: recovery fence failed with writes in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    }
+    if(launched && !ok) {
+        /* Kernel may have partially folded Pos in place without completing OldPos; do not
+         * re-run host wrapping on partially mutated state. Drain cleanly via controlled stop. */
+        gizmo_request_controlled_stop(90001013, "gizmo_gpu_do_box_wrapping: post-launch failure",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    return ok ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+struct MergeSplitActiveBins {
+    unsigned char active[TIMEBINS];
+};
+
+int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand)
+{
+    if(!out_has_cand) {return 0;}
+#ifdef PREVENT_PARTICLE_MERGE_SPLIT
+    *out_has_cand = 0;
+    return 1;
+#elif !defined(PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT) && \
+      !defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && \
+      !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && \
+      !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
+    if(NumPart <= 0) {*out_has_cand = 0; return 1;}
+    if(!P || (N_gas > 0 && !CellP)) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, NumPart)) {return 0;}
+
+    MergeSplitActiveBins ab = {};
+    int any_active_bin = 0;
+    for(int b = 0; b < TIMEBINS; b++) {
+        ab.active[b] = TimeBinActive[b] ? 1u : 0u;
+        if(ab.active[b]) {any_active_bin = 1;}
+    }
+    if(!any_active_bin) {*out_has_cand = 0; return 1;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    const struct gas_cell_data *kc = CellP;
+    const int n_gas_loc = N_gas;
+    const double min_mass = All.MinMassForParticleMerger;
+    const double max_mass = All.MaxMassForParticleSplit;
+#ifdef SINK_WIND_SPAWN
+    const MyIDType spawn_id = All.SpawnedWindCellID;
+#endif
+    int has_cand = 0;
+    bool ok = false;
+    bool launched = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        launched = true;
+        Kokkos::parallel_reduce("gpu_merge_split_cand_scan", Kokkos::RangePolicy<>(exec, 0, NumPart),
+            KOKKOS_LAMBDA(const int i, int &lmax) {
+                const int tb = kp[i].TimeBin;
+                if(tb < 0 || tb >= TIMEBINS || !ab.active[tb]) {return;}
+                const double m = kp[i].Mass;
+                if(m <= 0) {return;}
+                const int type = kp[i].Type;
+#if defined(GALSF)
+                if(type != 0 && type != 4) {return;}
+#else
+                if(type != 0) {return;}
+#endif
+                if(kp[i].KernelRadius <= 0) {return;}
+                if(type == 0 && i < n_gas_loc && kc != NULL && kc[i].recent_refinement_flag == 1) {return;}
+                int cand = 0;
+#if !defined(PREVENT_PARTICLE_MERGE) && !defined(GRAIN_RDI_TESTPROBLEM)
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                const int star_no_merge = (type == 4 && kp[i].StarIdx > 0) ? 1 : 0;
+#else
+                const int star_no_merge = 0;
+#endif
+                if(!star_no_merge) {
+#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
+                    if(type == 4) {cand = 1;}
+                    else
+#endif
+                    {
+#ifdef SINK_WIND_SPAWN
+                        if(type == 0 && kp[i].ID == spawn_id) {cand = 1;}
+#endif
+                        if(type > 0) {
+                            if(!(m > 0.5 * min_mass) && (m <= min_mass)) {cand = 1;}
+                        } else {
+                            if(m <= min_mass) {cand = 1;}
+                        }
+                    }
+                }
+#endif
+                if(type == 0 && m >= max_mass) {cand = 1;}
+                if(cand && lmax < 1) {lmax = 1;}
+            }, Kokkos::Max<int>(has_cand));
+        if(!gizmo_gpu_check_last_error("gpu_merge_split_cand_scan", NumPart, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try {
+            exec.fence("gpu_merge_split_cand_scan_err");
+        } catch(const std::exception &) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90001014,
+                    "gizmo_gpu_merge_split_has_any_candidate: recovery fence failed with reads in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    }
+    if(!ok) {return 0;}
+    *out_has_cand = (has_cand > 0) ? 1 : 0;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int gizmo_gpu_merge_split_max_star_softening(double *out_max_eps)
+{
+    if(!out_max_eps) {return 0;}
+#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
+    if(NumPart <= 0) {*out_max_eps = 0.0; return 1;}
+    if(!P) {return 0;}
+    if(gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, NumPart)) {return 0;}
+
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct particle_data *kp = P;
+    double max_eps = 0.0;
+    bool ok = false;
+    bool launched = false;
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        launched = true;
+        Kokkos::parallel_reduce("gpu_merge_split_max_star_eps", Kokkos::RangePolicy<>(exec, 0, NumPart),
+            KOKKOS_LAMBDA(const int ip, double &lmax) {
+                if(kp[ip].Type == 4) {
+                    const double eps = ForceSoftening_KernelRadius_P(ip, kp);
+                    if(eps > lmax) {lmax = eps;}
+                }
+            }, Kokkos::Max<double>(max_eps));
+        if(!gizmo_gpu_check_last_error("gpu_merge_split_max_star_eps", NumPart, 0)) {
+            ok = true;
+        }
+    } catch(const std::exception &) {
+        try {
+            exec.fence("gpu_merge_split_max_star_eps_err");
+        } catch(const std::exception &) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90001015,
+                    "gizmo_gpu_merge_split_max_star_softening: recovery fence failed with reads in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        ok = false;
+    }
+    if(!ok) {return 0;}
+    *out_max_eps = (max_eps > 0.0) ? max_eps : 0.0;
+    return 1;
+#else
     return 0;
 #endif
 }

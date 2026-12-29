@@ -47,6 +47,9 @@ struct Riemann_outputs
 {
     MyDouble P_M;
     MyDouble S_M;
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    unsigned char S_M_is_unsigned_wavespeed; /*!< 1 when S_M holds an unsigned max wavespeed (KT) rather than a signed contact speed */
+#endif
 #ifdef MAGNETIC
     MyDouble B_normal_corrected;
     MyDouble cfast_L;
@@ -80,6 +83,7 @@ struct rotation_matrix
 /* --------------------------------------------------------------------------------- */
 GIZMO_GPU_FUNCTION static inline double actual_slopelimiter(double dQ_1, double dQ_2);
 GIZMO_GPU_FUNCTION static inline double get_dQ_from_slopelimiter(double dQ_1, MyFloat grad[3], struct kernel_hydra kernel, double rinv);
+template <bool WaveSpeedsOnly = false>
 static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
                           double v_line_L, double v_line_R, double cs_L, double cs_R);
@@ -109,6 +113,7 @@ static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(struct Input_vec_Riemann 
                               double v_line_L, double v_line_R, double cs_L, double cs_R);
 #include "reconstruct_face_states.h"
 #ifdef MAGNETIC
+template <bool WaveSpeedsOnly = false>
 static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION void rotate_states_to_face(struct Input_vec_Riemann *Riemann_vec, Vec3<double> n_unit, struct rotation_matrix *rot_matrix);
 static GIZMO_GPU_FUNCTION void rotate_fluxes_back_to_lab(struct Riemann_outputs *Riemann_out, struct rotation_matrix rot_matrix);
@@ -154,8 +159,12 @@ GIZMO_GPU_FUNCTION static inline double get_dQ_from_slopelimiter(double dQ_1, My
 /* Top-level Riemann solver routine: call this, it will call sub-routines */
 /*  (written by P. Hopkins, this is just a wrapper though for the various sub-routines) */
 /* --------------------------------------------------------------------------------- */
+template <bool WaveSpeedsOnly>
 static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit, double press_tot_limiter)
 {
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    Riemann_out->S_M_is_unsigned_wavespeed = 0;
+#endif
     if((Riemann_vec.L.p < 0 && Riemann_vec.R.p < 0)||(Riemann_vec.L.rho < 0)||(Riemann_vec.R.rho < 0))
     {
         printf("FAILURE: Unphysical Inputs to Reimann Solver: Left P/rho=%g/%g, Right P/rho=%g/%g \n",
@@ -187,8 +196,15 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
     /* here we haven't reconstructed the sound speeds and internal energies explicitly, so need to do it from pressure, density */
     Riemann_vec.L.cs = sqrt(GAMMA_G0 * Riemann_vec.L.p / Riemann_vec.L.rho);
     Riemann_vec.R.cs = sqrt(GAMMA_G0 * Riemann_vec.R.p / Riemann_vec.R.rho);
+#ifdef MAGNETIC
+    if constexpr (!WaveSpeedsOnly) {
+        Riemann_vec.L.u  = Riemann_vec.L.p / (GAMMA_G9 * Riemann_vec.L.rho);
+        Riemann_vec.R.u  = Riemann_vec.R.p / (GAMMA_G9 * Riemann_vec.R.rho);
+    }
+#else
     Riemann_vec.L.u  = Riemann_vec.L.p / (GAMMA_G9 * Riemann_vec.L.rho);
     Riemann_vec.R.u  = Riemann_vec.R.p / (GAMMA_G9 * Riemann_vec.R.rho);
+#endif
 #endif
     
 #ifdef MAGNETIC
@@ -196,9 +212,11 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
     /* rotate the state to the face, so we can use the 1D riemann solver */
     rotate_states_to_face(&Riemann_vec, n_unit, &rot_matrix);
     /* send it to our 1D MHD solver, which will try several solutions until it gets a positive pressure */
-    HLLD_Riemann_solver(Riemann_vec, Riemann_out, press_tot_limiter);
-    /* rotate the returned fluxes back to the lab frame */
-    rotate_fluxes_back_to_lab(Riemann_out, rot_matrix);
+    HLLD_Riemann_solver<WaveSpeedsOnly>(Riemann_vec, Riemann_out, press_tot_limiter);
+    /* rotate the returned fluxes back to the lab frame (unused when only P_M / S_M are needed) */
+    if constexpr (!WaveSpeedsOnly) {
+        rotate_fluxes_back_to_lab(Riemann_out, rot_matrix);
+    }
 
 #else
     
@@ -257,6 +275,9 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
 static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                         double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R, double press_tot_limiter)
 {
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    Riemann_out->S_M_is_unsigned_wavespeed = 0;
+#endif
     double S_L,S_R;
     get_wavespeeds_and_pressure_star(Riemann_vec, Riemann_out, n_unit,  v_line_L, v_line_R, cs_L, cs_R, h_L, h_R, &S_L, &S_R, press_tot_limiter);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -277,6 +298,9 @@ static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riem
 static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R)
 {
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    Riemann_out->S_M_is_unsigned_wavespeed = 0;
+#endif
     /* estimate wave speed and simplest-average intermediate state (Primitive Variable Riemann Solvers approximate Riemann solver from Toro) */
     double S_L, S_R, S_plus, P_M, S_M;
     if((v_line_R - v_line_L) > DMAX(cs_L,cs_R)) // first check for vacuum solution, which is not accounted for in this
@@ -334,6 +358,9 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(struct Input_ve
     S_R=alpha*cs_R; if(v_line_R>0) {S_R+=v_line_R;} else {S_R-=v_line_R;} /* fastest right-side wavespeed */
     S_M=DMAX(S_L,S_R);
     Riemann_out->S_M = DMAX(cs_L+fabs(v_line_L) , cs_R+fabs(v_line_R)); /* note this does not have the limiter, otherwise corrections in hydro_core_meshless will be incorrect and unstable */
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    Riemann_out->S_M_is_unsigned_wavespeed = 1; /* S_M above is an unsigned max wavespeed, not a signed contact velocity */
+#endif
     double f_rho_left = Riemann_vec.L.rho * (v_line_L + S_M);
     double f_rho_right = Riemann_vec.R.rho * (v_line_R - S_M);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) /* MFV face vel is null, as we are in frame co-moving with face already */
@@ -500,6 +527,9 @@ static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec,
 static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                        double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R)
 {
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    Riemann_out->S_M_is_unsigned_wavespeed = 0;
+#endif
     /* first, we need to check for all the special/exceptional cases that will cause things to go haywire */
     if((Riemann_vec.L.p == 0 && Riemann_vec.R.p == 0) || (Riemann_vec.L.rho==0 && Riemann_vec.R.rho==0))
     {
@@ -971,6 +1001,7 @@ static GIZMO_GPU_FUNCTION void convert_face_to_flux(struct Riemann_outputs *Riem
 /*   (written by P. Hopkins) */
 /* -------------------------------------------------------------------------------------------------------------- */
 /* HLLD: (MHD) */
+template <bool WaveSpeedsOnly>
 static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter)
 {
     double v_frame = 0; /* frame velocity (in the direction of its normal): this will be used below! */
@@ -1107,6 +1138,25 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
         }
     }
     if(P_M <= MIN_REAL_NUMBER) {P_M = MIN_REAL_NUMBER; within_sampled_vacuum = 1;}
+
+    /* MFM transport sub-steps consume only P_M (validity) and S_M (signal speed); neither
+     * changes in the HLLD star/star-star flux fan below, so return early at 0-ULP parity. */
+    if constexpr (WaveSpeedsOnly)
+    {
+        if(within_sampled_vacuum == 1)
+        {
+            Riemann_out->P_M = MIN_REAL_NUMBER;
+            Riemann_out->S_M = 0;
+        } else {
+            Riemann_out->P_M = P_M;
+#if defined(HYDRO_MESHLESS_FINITE_MASS)
+            Riemann_out->S_M = S_M;
+#else
+            Riemann_out->S_M = 0;
+#endif
+        }
+        return;
+    }
     
     /* done trying different wavespeed estimates. we'll enter the flux computation if we have a valid pressure. 
         if not, this will return to the main hydro routine, and a lower-order reconstruction will be attempted */

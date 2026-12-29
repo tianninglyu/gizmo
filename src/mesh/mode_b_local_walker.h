@@ -204,6 +204,14 @@ struct ModeBTopleafMap {
  * Call outside parallel regions; the reference is valid until the next tree build. */
 const ModeBTopleafMap &mode_b_topleaf_map_current(void);
 
+/* Build a compact, remote-only pre-order top-level tree for GPU boundary-query pre-filtering
+ * in gizmo_gpu_build_queries_from_active(). Uses the exact same predicted node bounds as
+ * mode_b_walk_and_export(), pruning pure-local subtrees. Returns >0 node count when valid,
+ * or -1 when unavailable/disabled/empty (caller skips filter). */
+int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, double j_reach_scale,
+                                   std::vector<struct GxTopFilterNode> &out,
+                                   double *srm_root_half_out = nullptr);
+
 /* Compact read-only host-DRAM mirror of local tree nodes, Nextnode[], and Father[] for
  * Mode-B host tree walks and host hmaxupdate when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places
  * canonical Nodes[]/Extnodes[] in device HBM. Zero mirror allocation on CPU-only or
@@ -278,8 +286,8 @@ int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
 void mode_b_host_tree_invalidate(bool invalidate_particles = true);
 void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
-void mode_b_host_tree_sync_nodes(const int *nodes, int n);
-void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr);
+void mode_b_host_tree_sync_nodes(const int *nodes, int n, bool include_grav = true);
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr, bool include_grav = true);
 void mode_b_host_tree_refresh_nodes_from_device(void);
 void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,

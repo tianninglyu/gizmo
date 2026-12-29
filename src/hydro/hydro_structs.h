@@ -82,6 +82,16 @@ struct hydro_data_in
     MyFloat Pressure;
     MyFloat ConditionNumber;
     MyFloat FaceClosureError;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    MyDouble FaceClosurePhi[3];
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    MyDouble FaceClosureG[3][3];
+    MyDouble FaceClosureLambda[3][3];
+#endif
+#endif
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+    MyDouble CavityOffset[3];
+#endif
     MyFloat InternalEnergyPred;
     MyFloat SoundSpeed;
     MyFloat dt_hydrostep_i;
@@ -141,6 +151,9 @@ struct hydro_data_in
 
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Metallicity[NUM_METAL_SPECIES];
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs;
 #endif
 
 #ifdef CHIMES_TURB_DIFF_IONS
@@ -233,6 +246,12 @@ struct hydro_data_in
 #endif
 
     int TimeBin;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    MyDouble Volume_Target;
+#endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    MyFloat GammaEos;
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
 #ifdef CBE_INTEGRATOR_DUST
@@ -294,8 +313,11 @@ struct hydro_data_out
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
     MyFloat MaxKineticEnergyNgb;
 #endif
-#ifdef GENERAL_RELATIVITY
-    MyDouble DtVolume;              /*!< rate of change of the volume from the Riemann problems (used by the GR kick/predict) */
+#if defined(GENERAL_RELATIVITY) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    MyDouble DtVolume;              /*!< rate of change of the volume from the Riemann problems / swept meshless faces */
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    MyDouble dVolume;               /*!< pairwise-exchanged swept volume increment across timestep bins */
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
     signed char ElasticImpedanceNeighbour; /*!< 1 if any of the cell's pairs is within the scope of the elastic face impedance dissipation */
@@ -307,6 +329,13 @@ struct hydro_data_out
     MyDouble DtMass;
     MyDouble dMass;
     Vec3<MyDouble> GravWorkTerm;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    Vec3<MyDouble> dHydroMomentum;
+    MyDouble dHydroEnergy;
+#endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+    MyDouble dMetalMass[NUM_METAL_SPECIES];
+#endif
 #endif
 
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))

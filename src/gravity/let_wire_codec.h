@@ -214,6 +214,9 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
     if(!compact) {c.field(w.node.gasmass);}
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    c.field(w.node.dustmass);
+#endif
 #ifdef RT_USE_GRAVTREE
     if(!plain) {c.field(w.node.stellar_lum);}
 #ifdef CHIMES_STELLAR_FLUXES
@@ -273,7 +276,7 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
     if(!compact) {c.field(w.leaf_ags_zeta);}
 #endif
     c.field(w.leaf_force_softening);
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     c.field(w.leaf_id);
 #endif
 }

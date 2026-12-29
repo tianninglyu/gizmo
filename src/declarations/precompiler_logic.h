@@ -29,6 +29,49 @@
 #define SLOPE_LIMITER_TOLERANCE 1
 #endif
 
+#if defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_EXACT_FACE_CLOSURE)
+#define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
+#endif
+
+/* ----- periodic Cartesian pseudospectral Euler hydrodynamics (hydro/pseudospectral_hydro.h) -----
+ * Early block: defaults and auto-enables needed before default hydro/mesh/timestep blocks run.
+ * Full physics compatibility checks live at the end of this file after all auto-enable blocks. */
+#ifdef HYDRO_PSEUDOSPECTRAL
+#if defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
+#error "HYDRO_PSEUDOSPECTRAL cannot be combined with HYDRO_MESHLESS_FINITE_MASS or SPH hydro solvers"
+#endif
+#if defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 0)
+#error "HYDRO_PSEUDOSPECTRAL requires a static Cartesian grid (HYDRO_FIX_MESH_MOTION must be 0 or unset)"
+#endif
+#ifndef HYDRO_REGULAR_GRID
+#define HYDRO_REGULAR_GRID
+#endif
+#ifndef BOX_PERIODIC
+#define BOX_PERIODIC
+#endif
+#ifndef HYDRO_FIX_MESH_MOTION
+#define HYDRO_FIX_MESH_MOTION 0
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_SPLIT
+#define HYDRO_PSEUDOSPECTRAL_SPLIT 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 0) && ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 1)
+#error "HYDRO_PSEUDOSPECTRAL_SPLIT must be 0 (conservative divergence) or 1 (Kennedy-Gruber skew-symmetric split)"
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_FILTER
+#define HYDRO_PSEUDOSPECTRAL_FILTER 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_FILTER) < 0) || ((HYDRO_PSEUDOSPECTRAL_FILTER) > 3)
+#error "HYDRO_PSEUDOSPECTRAL_FILTER must be 0 (Nyquist-zeroed), 1 (Hou-Li 36th-order), 2 (Orszag 2/3-rule), or 3 (Hou-Li + 2/3-rule)"
+#endif
+#endif /* HYDRO_PSEUDOSPECTRAL */
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
@@ -45,6 +88,9 @@
 #endif
 #if defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
 #error "GENERAL_RELATIVITY does not work with the SPH solvers"
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "GENERAL_RELATIVITY cannot be combined with HYDRO_EXPLICIT_SWEPT_VOLUME (GR already owns DtVolume and metric volume evolution)"
 #endif
 #ifndef GR_METRIC
 #define GR_METRIC (1)                 /* default: Kerr (Schwarzschild for GR_Spin=0) */
@@ -79,9 +125,44 @@
 #endif
 #endif
 
+#if defined(HYDRO_REGULAR_GRID) && !defined(HYDRO_REGULAR_GRID_LIMITER)
+#define HYDRO_REGULAR_GRID_LIMITER 1 /* 0=minmod, 1=MC (default), 2=van Leer, 3=MC with smooth-extrema preservation */
+#endif
+
+#if defined(HYDRO_REGULAR_GRID) && defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 0)
+#define HYDRO_REGULAR_GRID_STATIC 1
+#else
+#define HYDRO_REGULAR_GRID_STATIC 0
+#endif
+
+/* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
+ * cell update on static regular Cartesian grids. Kept off for MAGNETIC (whose HLLD
+ * total-energy flux includes magnetic energy, Powell divB, Dedner cleaning, and
+ * non-ideal heating handled by GIZMO's standard MHD path), GENERAL_RELATIVITY
+ * (which runs its own conserved-variable kick/predict) and HYDRO_PSEUDOSPECTRAL
+ * (which switches on HYDRO_REGULAR_GRID with a fixed mesh but owns the whole grid
+ * update itself; with this 0, HYDRO_REGULAR_GRID_LUNA_RIEMANN is 0 as well). */
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY) && !defined(HYDRO_PSEUDOSPECTRAL)
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
+#else
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
+#endif
+
+
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
 #define PREVENT_PARTICLE_MERGE_SPLIT  /* particle merging/splitting doesn't make sense with frozen grids */
+#endif
+
+/* Differentiable hydro/MHD requires synchronous global timesteps (before downstream checks like KETJU)
+ * and fixed particle count (no discrete merge/split). */
+#ifdef HYDRO_DIFFERENTIABLE
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
 #endif
 
 #if (defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) && !defined(HYDRO_SPH)
@@ -529,6 +610,10 @@
 #endif
 #endif
 
+#if (defined(GALSF_RESOLVEDISM) || defined(GALSF_RESOLVEDISM_SAMPLE_IMF)) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && !defined(ADAPTIVE_GRAVSOFT_FORGAS) /* SAMPLE_IMF switches RESOLVEDISM on further down */
+#define ADAPTIVE_GRAVSOFT_FORGAS            /* single stars: the gas they form from is softened on its own resolution scale; the stars keep their fixed softening */
+#endif
+
 #if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
 #define AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #endif
@@ -556,10 +641,13 @@
 #endif
 /* a chemistry library that tracks species hands each cell's result to the shared cache (store_solved_chemistry in cell_data.h), which is
    where every other module reads it: the species fractions, and for molecular networks the H2 fraction. A new library defines these two */
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1))
+#if defined(SGCHEM) && (CHEMISTRYNETWORK+0 == 5)
+#define SGCHEM_ACTS_ON_GAS /* SGChem network 5 cools the gas and follows its species (cooling/sgchem/sgchem_gas.h); network 17 is a library only */
+#endif
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_SPECIES
 #endif
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2))
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_H2
 #endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)
@@ -571,6 +659,31 @@
 /* set 'default' options for FIRE module packages as a whole */
 #ifdef FIRE_PHYSICS_DEFAULTS
 
+#if defined(FIRE_RHD) /* explicit RHD in fire, default settings. must come before everything below that asks whether an explicit RT solver is active */
+#define RT_M1  /* enable M1 as our default solver */
+#define RT_COMOVING /* enable comoving frame for radiation transport */
+#if !defined(RT_SPEEDOFLIGHT_REDUCTION)
+#define RT_SPEEDOFLIGHT_REDUCTION (0.5e8/C_LIGHT_CGS) /* modest reduced C as our default for radiation transport */
+#endif
+#if !defined(RT_SOURCES)
+#define RT_SOURCES (16+32) /* enable stars and BHs as radiation sources for injection initially */
+#endif
+#if !defined(RT_XRAY)
+#define RT_XRAY 3 /* soft + hard X-rays */
+#endif
+#if !defined(RT_CHEM_PHOTOION)
+#define RT_CHEM_PHOTOION 2 /* H+He photoionization */
+#endif
+#define RT_PHOTOELECTRIC /* photoelectric absorption */
+#define RT_LYMAN_WERNER /* Lyman-Werner absorption */
+#define RT_NUV /* near-ultraviolet */
+#define RT_OPTICAL_NIR /* optical and near-infrared */
+#define RT_INFRARED /* infrared */
+#endif // FIRE_RHD
+
+#if !defined(OPENMP)
+#define OPENMP                              /*! in modern code it would be ridiculous not to enable this */
+#endif
 #define COOLING                             /*! top-level switch for cooling */
 #define COOL_LOW_TEMPERATURES               /*! include low-temperature (<1e4 K) cooling */
 #define COOL_METAL_LINES_BY_SPECIES         /*! include high-temperature metal-line cooling, species-by-species */
@@ -615,12 +728,26 @@
 #define RT_USE_GRAVTREE_SAVE_RAD_FLUX  /* LEBRON-style gravtree flux save; mutex with explicit RT solvers (same reasoning as the GALSF_FB_FIRE_RT_* / SINK_*_HEATING blocks) */
 #endif
 #define OUTPUT_POTENTIAL
+#define OUTPUT_ADDITIONAL_RUNINFO /* output additional run information */
+#if !defined(IO_COMPRESS_HDF5)
+#define IO_COMPRESS_HDF5 /* enable HDF5 compression for I/O, reducing file sizes; set IO_COMPRESS_HDF5=0 to disable, =1 lossless, =2 default, =3 aggressive */
+#endif
+#define IO_REPAIR_COINCIDENT_POSITIONS /* repair coincident particle positions during I/O, on initial startup or snapshot restart */
 #define GALSF_SFR_CRITERION (0+1+2+64) // 0=density threshold, 1=virial criterion (strict), 2=convergent flow, 4=local extremum, 8=no sink in kernel, 16=not falling into sink, 32=hill (tidal) criterion, 64=Jeans criterion, 128=converging flow along all principle axes, 256=self-shielding/molecular, 512=multi-free-fall (smooth dependence on virial), 1024='catch' for un-resolvable densities
-#define ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT (0.1/UNIT_LENGTH_IN_KPC)
 #define GALSF_SFR_IMF_SAMPLING /* use the IMF-sampling discrete number of O-star scheme, no penalty at low mass-res */
+#if !defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
+#define GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF (2.0) /* spread the formation of the sampled O-stars over this multiple of the parent gas free-fall time */
+#endif
 #define FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT (1) /* ramp the SNe rate and massive stellar feedback fraction of total mass (essentially L/M) at low metallicities, leaves no dwarf stars below [Z/H]<-7 or so ramping down to -5 */
+#define GALSF_MERGER_STARCLUSTER_PARTICLES /* include star cluster particles, to avoid dense globulars bogging down the run massively */
 #if !defined(ADAPTIVE_TREEFORCE_UPDATE)
 #define ADAPTIVE_TREEFORCE_UPDATE (0.0625) /* re-walk the tree for a particle's gravity only once per this fraction of its dynamical time, extrapolating with the jerk in between */
+#endif
+#if !defined(DOMAIN_TIMEBINS)
+#define DOMAIN_TIMEBINS (1) /* better long-duration simulation optimization for deep timestep hierarchies */
+#endif
+#if !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !(defined(ADAPTIVE_GRAVSOFT_FORALL) && ((ADAPTIVE_GRAVSOFT_FORALL) & 2)) /* a particle type cannot be in both */
+#define ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION 2 /* use tidal criterion for adaptive gravitational softening of the high-resolution dark matter */
 #endif
 #endif // defaults = 3
 
@@ -631,6 +758,9 @@
 #define CONDUCTION_SPITZER  /* compute proper coefficients and anisotropy for conduction */
 #define VISCOSITY           /* enable viscosity */
 #define VISCOSITY_BRAGINSKII /* compute proper coefficients and anisotropy for viscosity */
+#if (FIRE_PHYSICS_DEFAULTS > 2) && !defined(MHD_CONSTRAINED_GRADIENT) /* setting the constrained-gradient method explicitly keeps it instead. src/Makefile repeats this condition to link HYPRE */
+#define MHD_MODIFIED_GRADIENT /* use modified gradient for MHD, in hybrid MG-CG mode by default */
+#endif
 #endif // FIRE_MHD
 
 #if defined(FIRE_CRS)
@@ -675,6 +805,9 @@
 #endif
 #if (FIRE_PHYSICS_DEFAULTS > 2)
 #define SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS /* purely a convention-choice when doing spawning, to use fraction of original BH mass -- this one more useful if using multi-resolution (hyper-refinement) techniques */
+#if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINK_TEST_WIND_MIXED_FASTSLOW) /* the two are alternative wind+jet models */
+#define SINK_RIAF_SUBEDDINGTON_MODEL (0.01) /* use the RIAF sub-Eddington model with a transition from the adaf-to-disk mode at a percent of eddington */
+#endif
 #endif
 #define SINK_SWALLOWGAS               /* allow BHs to accrete in principle */
 #if !defined(SINK_GRAVACCRETION)
@@ -700,6 +833,9 @@
 #if defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
 #define SINK_COSMIC_RAYS              /* allow CR injection from AGN */
 #endif
+#if (FIRE_PHYSICS_DEFAULTS > 2) && defined(COSMIC_RAY_FLUID) && !defined(SINK_CR_INJECTION_AT_TERMINATION)
+#define SINK_CR_INJECTION_AT_TERMINATION (0.25) /* spawned jet/wind cells release their CRs once slowed below this fraction of the launch speed */
+#endif
 #endif // FIRE_BHS
 
 #if defined(PMGRID)
@@ -714,7 +850,18 @@
 #endif
 #endif
 #endif
+#if (FIRE_PHYSICS_DEFAULTS == 3) && defined(BOX_PERIODIC) && defined(PM_PLACEHIGHRESREGION) && !defined(MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS /* loudly clip ultra-diffuse gas cells that escape far outside the high-res zoom-in PM region at z < 5; set MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS=0 to disable */
+#endif
 #endif // PMGRID check
+
+#if (defined(COSMIC_RAY_FLUID) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION)) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* not implemented together */
+#if !defined(TRANSPORT_SUBCYCLE)
+#define TRANSPORT_SUBCYCLE (20) /* maximum number of transport sub-cycles per hydro step -- optimization for explicit CR or RT */
+#endif
+#define TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS /* refresh gradients between transport sub-cycles */
+#define TRANSPORT_SUBCYCLE_PER_CELL_LEVELS /* each cell takes only the transport sub-cycles it needs */
+#endif
 
 #endif // FIRE_PHYSICS_DEFAULTS clauses
 
@@ -747,6 +894,23 @@
 
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION /* the single-star star-formation criterion (galaxy_sf/sfr_eff.cc): its own switch, so no sink-formation macro is defined in a single-star build */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF
+#error "GALSF_RESOLVEDISM_SF_CRITERION requires the gas collection (GALSF_RESOLVEDISM_SAMPLE_IMF)"
+#endif
+#if defined(GALSF_SFR_CRITERION) || defined(SINGLE_STAR_SINK_FORMATION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION is the single-star criterion: do not also set GALSF_SFR_CRITERION (the galaxy/sink criteria)"
+#endif
+#if defined(GALSF_SFR_VIRIAL_SCALING) || defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) || defined(GALSF_SFR_TIDAL_HILL_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION replaces the rate of the galaxy models: not with GALSF_SFR_VIRIAL_SCALING, GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED or GALSF_SFR_TIDAL_HILL_CRITERION"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY) && !defined(GALSF_RESOLVEDISM_SF_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY requires the single-star criterion (GALSF_RESOLVEDISM_SF_CRITERION)"
 #endif
 
 
@@ -788,6 +952,10 @@
 
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
 #define N_CR_PARTICLE_BINS 1
+#endif
+
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && !defined(EOS_GENERAL)
+#define EOS_GENERAL /* as in the list near the top of this file, for cosmic rays switched on by FIRE_CRS after it */
 #endif
 
 
@@ -1095,6 +1263,7 @@
 #define COMPUTE_JERK_IN_GRAVTREE /* needs to be computed in order to do the Hermite integration */
 #if !(defined(SINGLE_STAR_DIRECT_GRAVITY) && ((HERMITE_INTEGRATION) == 32))
 #define HERMITE_FOREIGN_SOURCE_TABLE /* Hermite passes take a foreign Hermite-type leaf at its owner's predicted state (gravtree.cc). Not needed when Hermite covers only sinks and their mutual gravity is the direct sum, which the tree never evaluates */
+#define LET_FOREIGN_LEAF_IDS /* the imported single-particle leaves carry their particle ID (ForeignLeafID, let_data.h) */
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(MAINTAIN_TREE_IN_REARRANGE)
 #define MAINTAIN_TREE_IN_REARRANGE /* spawning winds is the one thing that re-sequences the particles while the tree is still standing, and the Hermite pass walks that tree after the source terms have run, deliberately skipping the rebuild they asked for.  Together they need a tree whose links are repaired as particles move rather than one waiting to be rebuilt.  Every other caller re-sequences either inside a decomposition or immediately before a build, so this asks nothing of a run that does not spawn. */
@@ -1379,7 +1548,7 @@
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
    and sink capture both ask this one question (after every block above that can switch on one of its inputs) */
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#if defined(SINK_PARTICLES) && ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC))
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1478,6 +1647,12 @@
 #if !defined(RT_EVOLVE_FLUX) && !defined(CBE_INTEGRATOR_RADIATION) // evolving energy explicitly but not flux, flux-limiting is not disabled
 #define RT_FLUXLIMITER // default to include flux-limiter under these conditions
 #endif
+#endif
+
+/* Strictly classical GPU-resident implicit multi-group M1 Schur-PCG solver + coupled e_bar Strang RT-thermo.
+ * RT_IMPLICIT_SCHUR enables the standalone compact-active-set implicit subcycle accelerator (zero ML dependency). */
+#if defined(RT_IMPLICIT_SCHUR) && defined(RADTRANSFER) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES) && !defined(CBE_INTEGRATOR_RADIATION)
+#define RT_IMPLICIT_SCHUR_CORE
 #endif
 
 /* enable radiation pressure forces unless they have been explicitly disabled */
@@ -1779,6 +1954,18 @@
 #endif
 #endif
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+#if !defined(METALS) || !defined(TURB_DIFF_METALS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE needs METALS with TURB_DIFF_METALS"
+#endif
+#if !defined(HYDRO_MESHLESS_FINITE_MASS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is validated with HYDRO_MESHLESS_FINITE_MASS only (with HYDRO_MESHLESS_FINITE_VOLUME metal is not yet conserved across cell merges)"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL) || defined(TRANSPORT_SUBCYCLE) || defined(CHIMES_TURB_DIFF_IONS)
+#error "METALS_EXACT_PAIRWISE_EXCHANGE is not implemented yet with GALSF_ISMDUSTCHEM_MODEL, TRANSPORT_SUBCYCLE or CHIMES_TURB_DIFF_IONS"
+#endif
+#endif
+
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED)
 #define OUTPUT_DUST_TO_GAS_RATIO // helpful if these special modules are on to see this output and save it for use in analysis
 /* All three modules above are written against the Metallicity[] passive-scalar
@@ -1789,6 +1976,35 @@
 #if !defined(METALS)
 #define METALS
 #endif
+#endif
+
+#if defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) && !defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
+#error "OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
+#ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
+#ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
+#error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
+#if defined(MAGNETIC) || defined(COSMIC_RAY_FLUID) || defined(RADTRANSFER) || defined(GENERAL_RELATIVITY)
+#error "OUTPUT_ENERGY_STEP_TRACE: magnetic, cosmic-ray and radiation energy (and GR energies) are not in the trace's E yet"
+#endif
+#if defined(GRAVITY_ANALYTIC) || defined(ADAPTIVE_TREEFORCE_UPDATE)
+#error "OUTPUT_ENERGY_STEP_TRACE: E_pot = 1/2 sum m Phi needs a current self-gravity potential (no external field, no skipped tree walks)"
+#endif
+#if !defined(SELFGRAVITY_OFF) && !defined(EVALPOTENTIAL)
+#define EVALPOTENTIAL /* E_pot at full syncs */
+#endif
+#endif
+
+/* dust-weighted gas column per HEALPix direction (gravity/gravtree_treecol_pixels.h); after every definition of METALS and SELFGRAVITY_OFF */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+#if (GALSF_RESOLVEDISM_TREECOL_PIXELS != 12)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS must be 12: only the 12 HEALPix base pixels are implemented"
+#endif
+#if !defined(METALS) || defined(SELFGRAVITY_OFF)
+#error "GALSF_RESOLVEDISM_TREECOL_PIXELS sums gas weighted by its dust content in the gravity walk: it needs METALS and self-gravity"
+#endif
+#define TREECOL_PIXELS_N GALSF_RESOLVEDISM_TREECOL_PIXELS
 #endif
 
 /* COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
@@ -1957,7 +2173,7 @@
 #define NUM_STARFORGE_FEEDBACK_TRACERS 0
 #endif
 
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* SGCHEM takes its gas-phase C, O and Si from these slots, without the cooling tables */
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 10
 #else
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 0
@@ -2235,6 +2451,9 @@
 #if defined(TURB_DRIVING)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the turbulent driving field is defined in the box frame: the gas would sample a different phase of it after every shift. Use one or the other."
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, whereas HYDRO_PSEUDOSPECTRAL indexes cells on the fixed Cartesian box grid. Use one or the other."
+#endif
 #if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, which a reflecting or outflow boundary is not invariant under. Use one or the other."
 #endif
@@ -2282,8 +2501,35 @@
 #endif
 
 /* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(GALSF_EFFECTIVE_EQS) || defined(GALSF_SUBGRID_WINDS))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: incompatible with GALSF_EFFECTIVE_EQS and GALSF_SUBGRID_WINDS (star formation of an unresolved medium: its enrichment and wind kick would act on the cell that forms single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINK_PARTICLES)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with SINK_PARTICLES (new stars collecting gas next to accreting sinks)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(RADTRANSFER)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with RADTRANSFER (no luminosities of single stars and no handling of the donors' radiation)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(BOX_SHEARING) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with BOX_SHEARING (donors across the shearing boundary) and CBE_INTEGRATOR_ON_GAS_MESH (the donors' moments)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(GENERAL_RELATIVITY)
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: not implemented yet together with GENERAL_RELATIVITY (the donors' conserved quantities)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM)
+#define GALSF_RESOLVEDISM /* the sampled stars carry their drawn mass in the single-star record */
+#endif
 #if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
 #error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
+#endif
+#if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES needs GALSF_RESOLVEDISM (single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_WINDS needs GALSF_RESOLVEDISM (single stars)"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_RESOLVEDISM)
+#error "GALSF_RESOLVEDISM_TYPE_IA needs GALSF_RESOLVEDISM (single stars)"
 #endif
 #if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
 #error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
@@ -2294,8 +2540,8 @@
 #if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION)
 #error "GALSF_RESOLVEDISM: incompatible with GALSF_SFR_IMF_SAMPLING and GALSF_SFR_IMF_VARIATION (star particles that stand for a population)"
 #endif
-#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION)
-#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks (a second single-star model)"
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_SINK_FORMATION) || defined(SINGLE_STAR_FB_SNE) || defined(SINGLE_STAR_FB_WINDS)
+#error "GALSF_RESOLVEDISM: incompatible with STARFORGE single-star sinks and their feedback (a second single-star model)"
 #endif
 #if defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
 #error "GALSF_RESOLVEDISM: incompatible with GALSF_MERGER_STARCLUSTER_PARTICLES (merges star particles into clusters; a single star is never merged)"
@@ -2308,15 +2554,61 @@
 #endif
 /* not implemented yet (pfhopkins/gizmo#69): these give every Type-4 particle the rates of a stellar population; each check goes with the
    change that gives single stars their own source term */
-#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-#error "GALSF_RESOLVEDISM: supernovae, winds and mass return of single stars are not implemented yet"
+#if defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: single stars are no source of GALSF_FB_THERMAL or GALSF_FB_FIRE_STELLAREVOLUTION (feedback of stellar populations)"
 #endif
-#if defined(GALSF_FB_FIRE_RT_LOCALRP) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#if defined(COSMIC_RAY_SUBGRID_LEBRON) && defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM: cosmic rays from single-star supernovae are not implemented yet (COSMIC_RAY_SUBGRID_LEBRON takes the supernova rate of a population for every Type-4 particle)"
+#endif
+/* with GALSF_FB_MECHANICAL the deaths of single stars are timed by the stellar tables (galaxy_sf/single_star_feedback.cc) */
+#if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: GALSF_FB_MECHANICAL for single stars needs GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#ifdef GALSF_FB_MECHANICAL
+#define GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY /* single stars: supernovae give their whole energy as heat, no radial momentum */
+#define GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS /* single stars: shares over the star's own kernel, weights mass x kernel */
+#define GALSF_RESOLVEDISM_MASS_RETURN_EVENTS /* single stars: mass return (mode 1 of the mechanical feedback loop) with its momentum */
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_WINDS: the winds of single stars need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: the Type Ia supernovae of single white dwarfs need GALSF_FB_MECHANICAL and GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "GALSF_RESOLVEDISM_TYPE_IA: not implemented yet with GALSF_ISMDUSTCHEM_MODEL (gas turned into Type Ia ejecta would keep its dust)"
+#endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP)
+#define GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP /* winds: each grid star is read at the star's fraction of its life, so that all its wind has left at its death */
+#endif
+#if defined(GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES) && !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES is an option of the single-star supernovae (GALSF_FB_MECHANICAL)"
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
 #error "GALSF_RESOLVEDISM: local radiative feedback of single stars is not implemented yet"
 #endif
-#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
-#error "GALSF_RESOLVEDISM: luminosities of single stars are not implemented yet"
+#if defined(GALSF_FB_FIRE_RT_LOCALRP)
+#error "GALSF_RESOLVEDISM: single stars have their own radiation pressure on dust (GALSF_RESOLVEDISM_RADPRESSURE); GALSF_FB_FIRE_RT_LOCALRP would push the gas with the rates of a stellar population"
 #endif
+/* single stars shine with the band luminosities of the stellar tables (radiation/rt_functions.h); bands without a table column are refused */
+#if (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM: luminosities of single stars need GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(RT_SOFT_XRAY) || defined(RT_HARD_XRAY)
+#error "GALSF_RESOLVEDISM: the stellar tables have no X-ray band (RT_XRAY)"
+#endif
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: the sources are single stars with table photon rates (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#error "GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION: its time bucket (CPU_PHOTOION_PER_DIRECTION) is the HII-heating slot; GALSF_FB_FIRE_RT_HIIHEATING cannot be on beside it"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the sources are single stars with table luminosities (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
+#endif
+#if defined(GALSF_RESOLVEDISM_RADPRESSURE) && defined(RT_RAD_PRESSURE_FORCES)
+#error "GALSF_RESOLVEDISM_RADPRESSURE: the M1 radiation transport pushes the gas itself (RT_RAD_PRESSURE_FORCES); set RT_DISABLE_RAD_PRESSURE or leave this flag off"
 #endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
@@ -2356,3 +2648,236 @@
 #define EOS_PROVIDES_ENTROPY
 #define EOS_PROVIDES_CV
 #endif
+
+#if defined(KEEP_CHILD_IDS_IN_ICS) && (defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS reads the child numbers of the initial conditions; NO_CHILD_IDS_IN_ICS and ASSIGN_NEW_IDS discard them"
+#endif
+#if defined(CONVERT_OLD_CHILD_IDS) && defined(SINK_WIND_SPAWN)
+#error "CONVERT_OLD_CHILD_IDS: cells spawned by SINK_WIND_SPAWN hold the sink's ID in ID_generation and must not be converted"
+#endif
+#if defined(CONVERT_OLD_CHILD_IDS) && defined(BOX_BND_PARTICLES)
+#error "CONVERT_OLD_CHILD_IDS: boundary particles share their IDs by design and must not be renamed"
+#endif
+#if !defined(GALSF) && (defined(KEEP_CHILD_IDS_IN_ICS) || defined(CONVERT_OLD_CHILD_IDS))
+#error "KEEP_CHILD_IDS_IN_ICS and CONVERT_OLD_CHILD_IDS act on the child-identity check of star-forming builds (GALSF) only"
+#endif
+
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_precompiler_logic.h"
+#elif defined(KETJU_MERGE_STARS) || defined(KETJU_PN_REMNANTS) || defined(KETJU_MERGER_FILE)
+#error "KETJU_MERGE_STARS, KETJU_PN_REMNANTS and KETJU_MERGER_FILE require KETJU_REGULARIZATION"
+#endif
+
+/* SGChem chemistry (cooling/sgchem). Late in this file, after every block that switches on one of the modules it checks. */
+#ifdef SGCHEM
+#if !defined(COOLING) || !defined(METALS)
+#error "SGCHEM requires COOLING and METALS"
+#endif
+#if !defined(CHEMISTRYNETWORK) || ((CHEMISTRYNETWORK+0 != 5) && (CHEMISTRYNETWORK+0 != 17))
+#error "SGCHEM requires CHEMISTRYNETWORK=5 (H2, H+, CO) or CHEMISTRYNETWORK=17 (adds He+, He++, D+, HD)"
+#endif
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+#error "SGCHEM, CHIMES and COOL_GRACKLE are alternative chemistry networks: choose one"
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+#error "SGCHEM: COOL_MOLECFRAC=6 integrates its own H2 fraction; the network follows H2 itself"
+#endif
+/* not implemented yet (pfhopkins/gizmo#69): each check goes with the change that couples the module to the network */
+#if defined(RADTRANSFER) || defined(RT_USE_TREECOL_FOR_NH) || defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_ISRF_BACKGROUND)
+#error "SGCHEM: photochemistry from a transported radiation field, stellar or background far-UV light, tree columns or HII regions is not implemented yet"
+#endif
+#if defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+#error "SGCHEM: ionization by an evolved cosmic-ray fluid or COSMIC_RAY_SUBGRID_LEBRON is not implemented yet"
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "SGCHEM: dust and depletion from GALSF_ISMDUSTCHEM_MODEL are not implemented yet"
+#endif
+#if defined(TWO_TEMPERATURE_PLASMA) || defined(EOS_SUBSTELLAR_ISM)
+#error "SGCHEM: the network solves for one gas temperature with its own equation of state; TWO_TEMPERATURE_PLASMA and EOS_SUBSTELLAR_ISM are not implemented yet"
+#endif
+#if (CHEMISTRYNETWORK+0 == 17)
+#define SGCHEM_NUM_TRACKED_SPECIES 7
+#else
+#define SGCHEM_NUM_TRACKED_SPECIES 3
+#endif
+#elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
+#error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
+#endif
+
+/* Differentiable MFM/MFV Hydro & Ideal MHD (hydro/differentiable_hydro_mhd.cc):
+ * Guard unsupported physics modules at compile time. */
+#ifdef HYDRO_DIFFERENTIABLE
+#if !defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#error "HYDRO_DIFFERENTIABLE requires HYDRO_MESHLESS_FINITE_MASS or HYDRO_MESHLESS_FINITE_VOLUME"
+#endif
+#if defined(HYDRO_SPH) || defined(HYDRO_REGULAR_GRID)
+#error "HYDRO_DIFFERENTIABLE supports MFM/MFV only; incompatible with HYDRO_SPH and HYDRO_REGULAR_GRID"
+#endif
+#if !defined(SELFGRAVITY_OFF)
+#error "HYDRO_DIFFERENTIABLE requires SELFGRAVITY_OFF (self-gravity tree adjoint is not included)"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+#error "HYDRO_DIFFERENTIABLE supports ideal-gas EOS only"
+#endif
+#if defined(COOLING) || defined(GALSF) || defined(SINK_PARTICLES) || defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID)
+#error "HYDRO_DIFFERENTIABLE is incompatible with COOLING, GALSF, SINK_PARTICLES, RADTRANSFER, and COSMIC_RAY_FLUID"
+#endif
+#if defined(TURB_DRIVING) || defined(TURB_DIFFUSION) || defined(CONDUCTION) || defined(VISCOSITY) || defined(MHD_NON_IDEAL)
+#error "HYDRO_DIFFERENTIABLE is incompatible with TURB_DRIVING, TURB_DIFFUSION, CONDUCTION, VISCOSITY, and MHD_NON_IDEAL"
+#endif
+#if defined(MHD_CONSTRAINED_GRADIENT) || defined(MHD_MODIFIED_GRADIENT) || defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME)
+#error "HYDRO_DIFFERENTIABLE is incompatible with MHD_CONSTRAINED_GRADIENT, MHD_MODIFIED_GRADIENT, and MHD_ALTERNATIVE_LEAPFROG_SCHEME"
+#endif
+#if defined(GENERAL_RELATIVITY) || defined(GRAIN_FLUID) || defined(BOX_SHEARING) || defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE)
+#error "HYDRO_DIFFERENTIABLE is incompatible with GENERAL_RELATIVITY, GRAIN_FLUID, BOX_SHEARING, and ENERGY_ENTROPY_SWITCH_IS_ACTIVE"
+#endif
+#if defined(HYDRO_VOLUME_CORRECTIONS) || defined(HYDRO_KERNEL_SURFACE_VOLCORR) || defined(KERNEL_CRK_FACES) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(HYDRO_PARTITION_UNITY_IMPROVE_FD) || defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION) || defined(HYDRO_REPLACE_RIEMANN_KT)
+#error "HYDRO_DIFFERENTIABLE is incompatible with alternate face/volume/KT hydro variants"
+#endif
+#if defined(MERGE_SPLIT_HARDCODE_MIN_MASS) || defined(PARTICLE_EXCISION) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "HYDRO_DIFFERENTIABLE is incompatible with particle creation/removal flags (MERGE_SPLIT_HARDCODE_MIN_MASS, PARTICLE_EXCISION, BOX_OUTFLOW_*)"
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_STENCIL_ONLY_LIMITER) || defined(HYDRO_SMOOTH_EXTREMA_LIMITER) \
+    || defined(HYDRO_LLOYD_STEERING_CHI) || defined(HYDRO_EPS_PVEL_VAL) || defined(HYDRO_UNSMOOTHED_MESH_VEL) || defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) || defined(TRANSPORT_SUBCYCLE)
+#error "HYDRO_DIFFERENTIABLE has no adjoint of the swept-volume, face-closure, limiter and mesh-velocity options, or of TRANSPORT_SUBCYCLE"
+#endif
+#if defined(GRAVITY_ANALYTIC) || defined(EOS_ENFORCE_ADIABAT) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) \
+    || (SLOPE_LIMITER_TOLERANCE == 0) || (defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION != 5) && (HYDRO_FIX_MESH_MOTION != 7))
+#error "HYDRO_DIFFERENTIABLE has no adjoint of analytic gravity, an imposed adiabat, target-mesh generation, reflecting walls, SLOPE_LIMITER_TOLERANCE=0, or mesh motions other than 5 and 7"
+#endif
+#if defined(GAMMA_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || defined(FORCE_ENTROPIC_EOS_BELOW) \
+    || defined(FREEZE_HYDRO) || defined(BOX_BND_PARTICLES) || defined(MHD_BATTERY_MECHANISMS) || defined(COOL_DISK_BETA) || defined(CBE_INTEGRATOR) || defined(DM_HEATING)
+#error "HYDRO_DIFFERENTIABLE has no adjoint of modified equations of state, FREEZE_HYDRO, BOX_BND_PARTICLES, MHD_BATTERY_MECHANISMS, COOL_DISK_BETA, CBE_INTEGRATOR or DM_HEATING"
+#endif
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(KETJU_REGULARIZATION)
+#error "HYDRO_DIFFERENTIABLE is incompatible with SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM and KETJU_REGULARIZATION"
+#endif
+#endif
+
+/* static regular grid: ideal-gas Riemann fast path, decided here after every block that can switch on EOS_GENERAL */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
+#else
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
+#endif
+
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(GALSF_ISMDUSTCHEM_MODEL)
+#error "HYDRO_REGULAR_GRID (static, conserved update) carries the metals across the faces with the mass, but not the dust arrays of GALSF_ISMDUSTCHEM_MODEL: that combination is not supported"
+#endif
+
+#if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
+#endif
+
+/* Normalize IO_COMPRESS_HDF5 into IO_COMPRESS_HDF5_LEVEL:
+   - unset or IO_COMPRESS_HDF5=0 : IO_COMPRESS_HDF5_LEVEL 0 (uncompressed HDF5)
+   - IO_COMPRESS_HDF5=1          : IO_COMPRESS_HDF5_LEVEL 1 (lossless shuffle+deflate(1), no rounding)
+   - bare IO_COMPRESS_HDF5 or =2 : IO_COMPRESS_HDF5_LEVEL 2 (default: shuffle+deflate(1), 10b Metallicity,
+                                                             7b non-restart diagnostic/closure blocks;
+                                                             all other evolved state stays lossless)
+   - IO_COMPRESS_HDF5=3          : IO_COMPRESS_HDF5_LEVEL 3 (opt-in aggressive ~2 sig-fig float32 rounding) */
+#ifdef IO_COMPRESS_HDF5
+#if (~(~IO_COMPRESS_HDF5 + 0) == 0) && (~(~IO_COMPRESS_HDF5 + 1) == 1)
+#define IO_COMPRESS_HDF5_LEVEL 2
+#elif (IO_COMPRESS_HDF5 == 0) || (IO_COMPRESS_HDF5 == 1) || (IO_COMPRESS_HDF5 == 2) || (IO_COMPRESS_HDF5 == 3)
+#define IO_COMPRESS_HDF5_LEVEL (IO_COMPRESS_HDF5)
+#else
+#error "IO_COMPRESS_HDF5 must be set bare (default = 2), =0 (off), =1 (lossless), =2 (restart-safe default), or =3 (aggressive)"
+#endif
+#else
+#define IO_COMPRESS_HDF5_LEVEL 0
+#endif
+
+/* Normalize MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS into MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE:
+   - unset or =0 : 0 (off, even under FIRE_PHYSICS_DEFAULTS=3)
+   - bare or !=0 : 1 when periodic cosmological zoom-in (BOX_PERIODIC && PMGRID && PM_PLACEHIGHRESREGION), else 0 */
+#ifdef MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS
+#if (~(~MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS + 0) == 0) && (~(~MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS + 1) == 1)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 1
+#elif (MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS == 0)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 0
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 1
+#endif
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT 0
+#endif
+#if MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_OPT && defined(BOX_PERIODIC) && defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE 1
+#else
+#define MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE 0
+#endif
+
+/* Periodic Cartesian pseudospectral Euler solver (hydro/pseudospectral_hydro.h).
+ * Placed last, AFTER every auto-enable block (EOS_SUBSTELLAR_ISM, COOL_MOLECFRAC_NONEQM,
+ * FIRE_PHYSICS_DEFAULTS, SINGLE_STAR_STARFORGE_DEFAULTS, TURB_DIFF_*, AGS, etc.), so
+ * every derived macro (such as EOS_GENERAL, TURB_DIFFUSION, AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+ * is visible here.
+ *
+ * Supported physics (replicated small-box solver on a static periodic 1D/2D/3D Cartesian mesh):
+ *   - Compressible ideal-gas Euler hydrodynamics with constant adiabatic index EOS_GAMMA > 1
+ *     (or Leray-projected constant-density incompressible Euler with HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
+ *   - Optional operator-split Newtonian gravity (self-gravity, PMGRID, GRAVITY_ANALYTIC), compressible mode only
+ *   - Optional operator-split turbulent driving (TURB_DRIVING), purely solenoidal in incompressible mode
+ *   - Optional operator-split primordial cooling (COOLING) in compressible mode only
+ *
+ * HYDRO_PSEUDOSPECTRAL bypasses GIZMO's neighbor-loop density, gradient, Riemann-flux,
+ * diffusion, and feedback pipeline and does not advect passive scalars or magnetic fields.
+ * Every unsupported physics module is refused below. */
+#ifdef HYDRO_PSEUDOSPECTRAL
+#ifdef MAGNETIC
+#error "HYDRO_PSEUDOSPECTRAL supports unmagnetized Euler hydrodynamics only: MAGNETIC (MHD) is not supported"
+#endif
+#ifdef GENERAL_RELATIVITY
+#error "HYDRO_PSEUDOSPECTRAL is Newtonian periodic Euler hydrodynamics only: GENERAL_RELATIVITY is not supported"
+#endif
+#if defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z) || defined(BOX_BND_PARTICLES)
+#error "HYDRO_PSEUDOSPECTRAL requires periodic Cartesian boundaries without fixed boundary particles (incompatible with BOX_SHEARING, BOX_REFLECT_*, BOX_OUTFLOW_*, BOX_BND_PARTICLES)"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_HELMHOLTZ) || defined(EOS_ANEOS) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_GAMMA_VARIABLE) || defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || defined(EOS_GMC_BAROTROPIC) || defined(EOS_ENFORCE_ADIABAT) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || defined(HYDRO_MULTIFLUID) || defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+#error "HYDRO_PSEUDOSPECTRAL requires a constant-gamma ideal-gas EOS (incompatible with EOS_GENERAL, EOS_SUBSTELLAR_ISM, COOL_MOLECFRAC_NONEQM, EOS_ELASTIC, EOS_TILLOTSON, EOS_HELMHOLTZ, EOS_ANEOS, EOS_ENFORCE_ADIABAT, EOS_GMC_BAROTROPIC, EOS_TRUELOVE_PRESSURE, HYDRO_MULTIFLUID, COSMIC_RAY_FLUID, COSMIC_RAY_SUBGRID_LEBRON)"
+#endif
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && (defined(COOLING) || defined(COOL_DISK_BETA))
+#error "HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE enforces constant density and overwrites InternalEnergy from the Poisson pressure every step, so COOLING / COOL_DISK_BETA would be lost"
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM) || defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM) || defined(TWO_TEMPERATURE_PLASMA) || defined(COOL_METAL_LINES_BY_SPECIES) || defined(NUCLEAR_NETWORK)
+#error "HYDRO_PSEUDOSPECTRAL does not advect chemical/nuclear species or non-ideal thermodynamics (incompatible with COOL_MOLECFRAC_NONEQM, CHIMES, COOL_GRACKLE, SGCHEM, TWO_TEMPERATURE_PLASMA, COOL_METAL_LINES_BY_SPECIES, NUCLEAR_NETWORK)"
+#endif
+#if defined(GALSF) || defined(SINK_PARTICLES)
+#error "HYDRO_PSEUDOSPECTRAL bypasses the neighbor-loop density/feedback pipeline and requires a fixed Cartesian grid (incompatible with GALSF and SINK_PARTICLES)"
+#endif
+#if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE) || defined(RT_SOURCE_INJECTION)
+#error "HYDRO_PSEUDOSPECTRAL does not couple radiative transfer (incompatible with RADTRANSFER / RT_USE_GRAVTREE / RT_SOURCE_INJECTION)"
+#endif
+#if defined(CONDUCTION) || defined(VISCOSITY) || defined(TURB_DIFFUSION) || defined(TURB_DIFF_DYNAMIC) || defined(SUPER_TIMESTEP_DIFFUSION)
+#error "HYDRO_PSEUDOSPECTRAL bypasses GIZMO's neighbor-loop gradient and diffusion operators (incompatible with CONDUCTION, VISCOSITY, TURB_DIFFUSION, TURB_DIFF_DYNAMIC, SUPER_TIMESTEP_DIFFUSION)"
+#endif
+#if defined(METALS)
+#error "HYDRO_PSEUDOSPECTRAL does not advect passive scalars (incompatible with METALS)"
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+#error "HYDRO_PSEUDOSPECTRAL skips neighbor-loop density/AGS softening calculations (incompatible with ADAPTIVE_GRAVSOFT_FORGAS, ADAPTIVE_GRAVSOFT_FORALL, ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)"
+#endif
+#if defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) || defined(FORCE_ENTROPIC_EOS_BELOW) || defined(FREEZE_HYDRO) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(HYDRO_VOLUME_CORRECTIONS) || defined(HYDRO_KERNEL_SURFACE_VOLCORR) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(HYDRO_PARTITION_UNITY_IMPROVE_FD)
+#error "HYDRO_PSEUDOSPECTRAL replaces the finite-volume hydro loop (incompatible with ENERGY_ENTROPY_SWITCH_IS_ACTIVE, FORCE_ENTROPIC_EOS_BELOW, FREEZE_HYDRO, HYDRO_GENERATE_TARGET_MESH, HYDRO_VOLUME_CORRECTIONS, HYDRO_KERNEL_SURFACE_VOLCORR, HYDRO_EXPLICITLY_INTEGRATE_VOLUME, HYDRO_PARTITION_UNITY_IMPROVE_FD)"
+#endif
+#if defined(GRAIN_FLUID) || defined(PIC_MHD) || defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_HEATING) || defined(DM_SIDM)
+#error "HYDRO_PSEUDOSPECTRAL is incompatible with GRAIN_FLUID, PIC_MHD, CBE_INTEGRATOR, DM_FUZZY, DM_HEATING, and DM_SIDM"
+#endif
+#if defined(FOF) || defined(SUBFIND)
+#error "HYDRO_PSEUDOSPECTRAL cannot run the group finder (FOF, SUBFIND): it runs inside savepositions() while a mid-step snapshot's temporary state is installed and can move particles between slots, and the state is restored by slot afterwards"
+#endif
+/* Incompressible mode: the velocity is Leray-projected inside the spectral advance, but the gravity and driving
+ * half-kicks around it add the raw force, so a force with a gradient part would leave a divergent velocity at
+ * every sync point (snapshots and restart files), and the recovered pressure would miss the balancing term.
+ * Self-gravity of a constant-density periodic box vanishes, and an analytic potential only adds a hydrostatic
+ * pressure, so these are refused. TURB_DRIVING is allowed only with purely solenoidal driving
+ * (ST_SolWeight = 1), checked at start-up in gizmo_pseudospectral_init. */
+#if defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE) && (!defined(SELFGRAVITY_OFF) || defined(GRAVITY_ANALYTIC) || defined(PMGRID))
+#error "HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE requires SELFGRAVITY_OFF and no GRAVITY_ANALYTIC or PMGRID: the gravity kicks are not projected and would leave a divergent velocity"
+#endif
+#elif defined(HYDRO_PSEUDOSPECTRAL_SPLIT) || defined(HYDRO_PSEUDOSPECTRAL_FILTER) || defined(HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE)
+#error "HYDRO_PSEUDOSPECTRAL_SPLIT, HYDRO_PSEUDOSPECTRAL_FILTER, and HYDRO_PSEUDOSPECTRAL_INCOMPRESSIBLE require HYDRO_PSEUDOSPECTRAL"
+#endif /* HYDRO_PSEUDOSPECTRAL late compatibility gate */

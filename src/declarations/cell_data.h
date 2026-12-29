@@ -29,12 +29,22 @@ extern struct gas_cell_data
     MyDouble DtMass;                /*!< rate-of-change of particle masses (for drifting) */
     Vec3<MyDouble> GravWorkTerm;    /*!< MFV: sum over faces of the transferred mass flux times the pair separation, per unit cell mass; dot with the gravitational acceleration gives the specific heating rate that repays the potential energy of the exchanged mass */
     Vec3<MyDouble> ParticleVel;     /*!< actual velocity of the mesh-generating points */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    Vec3<MyDouble> dHydroMomentum;  /*!< pairwise-antisymmetric conserved momentum exchange (physical units) */
+    MyDouble dHydroEnergy;          /*!< pairwise-antisymmetric conserved total energy exchange (physical units) */
+#endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+    MyDouble dMetalMass[NUM_METAL_SPECIES]; /*!< pending metal mass exchange across the faces, booked from both cells like dMass */
+#endif
 #endif
     
     MyDouble Pressure;              /*!< current pressure */
     MyDouble InternalEnergy;        /*!< specific internal energy [internal thermal energy per unit mass] of cell */
     MyDouble InternalEnergyPred;    /*!< predicted value of the specific internal energy at the current time */
     MyDouble DtInternalEnergy;      /*!< rate of change of specific internal energy */
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    float TreeColDustColumn[TREECOL_PIXELS_N]; /*!< column of gas weighted by the dust-to-gas ratio relative to solar, per HEALPix direction [comoving code mass/length^2] */
+#endif
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     MyDouble InternalEnergy_FromIR_Pending; /*!< specific energy absorbed by the gas from the IR band since its last cooling call; the cooling solve takes it as heating */
 #endif
@@ -97,6 +107,15 @@ extern struct gas_cell_data
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
     MyDouble KernelDensityForVolumeRelaxation; /*!< kernel (surface-corrected, if enabled) density from the last density pass: the value Density_ExplicitInt relaxes toward */
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    MyDouble Volume_ExplicitInt;    /*!< explicitly integrated (kicked) cell volume following the discrete geometric conservation law (DGCL) */
+    MyDouble Volume_Pred;           /*!< drifted/predicted cell volume at current evaluation time */
+    MyDouble Volume_Target;         /*!< normalized kernel/PU target cell volume (sum_i Volume_Target == V_box) for pairwise volume-error diffusion */
+    MyDouble dVolume;               /*!< pairwise-exchanged swept cell volume increment across active/inactive timestep bins */
+#ifndef GENERAL_RELATIVITY
+    MyDouble DtVolume;              /*!< pairwise-antisymmetric swept face-volume rate dV/dt = -sum_j A_ij . v_eff_ij */
+#endif
 #endif
     
 #ifdef HYDRO_VOLUME_CORRECTIONS
@@ -259,6 +278,13 @@ extern struct gas_cell_data
     Vec3<MyDouble> NV_T_face_weights; /*!< weighted first moments sum(wk*dp[k]); used for face area estimation */
     MyDouble ConditionNumber;   /*!< condition number of the gradient matrix: needed to ensure stability */
     MyDouble FaceClosureError;      /*!< dimensionless measure of face closure */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    MyDouble FaceClosurePhi[3];     /*!< vector potential for conservative 0th-order face closure */
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    MyDouble FaceClosureG[3][3];    /*!< box-compatible 3x3 affine normalization for 1st-order moment */
+    MyDouble FaceClosureLambda[3][3]; /*!< tensor potential for 1st-order shared face centroid closure */
+#endif
+#endif
 #ifdef GENERAL_RELATIVITY
     struct gr_metric gr;            /*!< metric coefficients at the cell position */
     MyDouble DtEnergy;              /*!< rate of change of the conserved energy (tau) from the hydro step */
@@ -279,6 +305,9 @@ extern struct gas_cell_data
     
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Dyield[NUM_METAL_SPECIES];
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs; /*!< pair evaluations that can touch this cell in this hydro pass, counted in the gradient pass: divides the cell's holding in the debit bound */
 #endif
     
 #ifdef HYDRO_SPH
@@ -336,6 +365,14 @@ extern struct gas_cell_data
 #if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
     MyFloat HII;  /*!< ionized hydrogen fraction (ionized H nuclei per H nucleus), saved by a chemistry library that tracks it as a species (with RT_CHEM_PHOTOION the radiation module declares it) */
 #endif
+#if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !(defined(RADTRANSFER) && defined(RT_INFRARED)) && !defined(SGCHEM_ACTS_ON_GAS) \
+    && !(defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED)) /* those builds declare it in the ISM dust block (restart layout) */
+    MyFloat Dust_Temperature;  /*!< dust temperature from the cooling step [K], for output (with RADTRANSFER + RT_INFRARED, or SGChem, declared there) */
+#endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    MyFloat TracAbund[SGCHEM_NUM_TRACKED_SPECIES]; /*!< SGChem species H2, H+, CO per hydrogen nucleus (cooling/sgchem/sgchem_consts.h) */
+    MyFloat Dust_Temperature;  /*!< dust temperature of the last chemistry solve [K] */
+#endif
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
     MyFloat u_anchor;  /*!< the internal energy Temperature was last computed at. The u->T read is
                             anchored: T(u) = Temperature + (Gamma-1)*mu*U_TO_TEMP*(u - u_anchor), so
@@ -369,8 +406,15 @@ extern struct gas_cell_data
     MyDouble DM_Rho;                  /*!< kernel-weighted DM mass density at gas cell (physical) */
 #endif
     
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    integertime PhotoionizedUntil;    /*!< ionised by a single star while this is above the time of the last solve (All.Ti_Photoion) */
+#endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     MyFloat DelayTimeHII;             /*!< flag indicating particle is ionized by nearby star */
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    MyFloat SingleStarSFCooldown;     /*!< remaining time [physical] in which this cell forms no star after a birth */
+    unsigned char SingleStarSpawnBlock; /*!< 1 from a draw until the cell's next star-formation step (density new there): that step counts nothing off the cool-down */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
     MyFloat DelayTimeCoolingSNe;      /*!< flag indicating cooling is suppressed b/c heated by SNe */

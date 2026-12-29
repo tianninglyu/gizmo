@@ -45,10 +45,17 @@ static int block_written_in_snapshot(enum iofields blocknr)
     if(blocknr == IO_NONIDEAL_FLUX && All.SnapFormat != 3) {return 0;} /* written to HDF5 snapshots only: legacy binary formats never carry it */
 #endif
     if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.SnapFormat != 3) {return 0;}
+    if(blocknr == IO_SINK_ACCRETION_DEFICIT && (All.SnapFormat != 3 || (RestartFlag == 4 && All.ICFormat != 3))) {return 0;}
 #ifdef GALSF_RESOLVEDISM
     if(All.SnapFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
        || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
+#ifdef GALSF_FB_MECHANICAL
+       || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+       || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
+#endif
 #endif
        )) {return 0;}
 #endif
@@ -125,6 +132,9 @@ void savepositions(int num)
     {
         if(ThisTask == 0)
             printf("\nwriting snapshot file #%d... \n", num);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+        swept_volume_limiter_report();
+#endif
 
         bytes = comm_chunk_bytes();
         /* Collective OOM preflight (mirrors allocate_memory): mymalloc() does
@@ -137,6 +147,9 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:snapshot_buffer");   /* collective decision; not every caller polls after savepositions */
             return;
         }
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+        ledger_output(); /* one row per snapshot written; the ledger's only reduction */
+#endif
         if(!(CommBuffer = mymalloc("CommBuffer", bytes)))
         {
             printf("failed to allocate memory for `CommBuffer' (%g MB).\n", bytes / (1024.0 * 1024.0));
@@ -207,6 +220,9 @@ void savepositions(int num)
             snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/%s_%03d", outputdir, All.SnapshotFileBase, num);
 
 
+#ifdef KETJU_REGULARIZATION
+        ketju_output_states(1); /* the members of regions in the middle of their step: their state at this time, not on the chord */
+#endif
         ngroups = All.NumFilesPerSnapshot / All.NumFilesWrittenInParallel;
         if((All.NumFilesPerSnapshot % All.NumFilesWrittenInParallel)) {ngroups++;}
 
@@ -222,6 +238,9 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
 
+#ifdef KETJU_REGULARIZATION
+        ketju_output_states(0);
+#endif
         myfree(CommBuffer);
 
         if(ThisTask == 0)
@@ -762,20 +781,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
-                    for(k=0;k<NUM_METAL_SPECIES;k++)
-                    {
-                        MyOutputFloat val = (MyOutputFloat) P[pindex].Metallicity[k];
-#if defined(IO_COMPRESS_HDF5) && !defined(OUTPUT_IN_DOUBLEPRECISION)
-                        if(All.SnapFormat == 3) /* only with HDF5 compression: the low 13 mantissa bits of the float32, rounded to nearest even (masking alone would bias every value low), leave about 3 significant digits but let deflate compress this field. memcpy, not a pointer cast, avoids a strict-aliasing violation */
-                        {
-                            uint32_t b; memcpy(&b, &val, sizeof(b));
-                            b += 0xFFFu + ((b >> 13) & 1u);
-                            b &= 0xFFFFE000u;
-                            memcpy(&val, &b, sizeof(b));
-                        }
-#endif
-                        fp[k] = val;
-                    }
+                    for(k=0;k<NUM_METAL_SPECIES;k++) {fp[k] = (MyOutputFloat) P[pindex].Metallicity[k];}
                     fp += NUM_METAL_SPECIES;
                     n++;
                 }
@@ -1500,6 +1506,23 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type) {for(k = 0; k < SGCHEM_NUM_TRACKED_SPECIES; k++) {*fp++ = (MyOutputFloat) CellP[pindex].TracAbund[k];} n++;}
+            break;
+#endif
+        case IO_SINK_ACCRETION_DEFICIT:
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *dp++ = P[pindex].Sink_AccretionDeficit;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_SINKMDOT:
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; pindex++)
@@ -1544,6 +1567,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type) {struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); *ip_int++ = (r.event_bits == SINGLE_STAR_EVENT_AGB_DONE && r.M_at_SN_trigger > 0) ? (int) SINGLE_STAR_EVENT_IA_PENDING_IN_FILE : (int) r.event_bits; n++;}
+            break;
+#endif
         case IO_STAGE_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; pindex++)
@@ -1566,11 +1595,25 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *fp++ = (MyOutputFloat) ((CellP[pindex].PhotoionizedUntil > All.Ti_Photoion) ? 1 : 0);
+                    n++;
+                }
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
@@ -1579,6 +1622,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+                    if(blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE) {v = r.last_wind_log_age;}
+                    if(blocknr == IO_SINGLE_STAR_BIRTH_MASS) {v = r.M_birth;}
 #endif
                     *fp++ = (MyOutputFloat) v;
                     n++;
@@ -1957,7 +2004,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_DUST_TEMP:
-#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && GALSF_FB_FIRE_STELLAREVOLUTION > 2) || defined(SGCHEM_ACTS_ON_GAS)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -1986,6 +2033,18 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                 {
                     for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) CellP[pindex].Rad_Accel[k];}
                     fp += 3;
+                    n++;
+                }
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < TREECOL_PIXELS_N; k++) {fp[k] = (MyOutputFloat) CellP[pindex].TreeColDustColumn[k];}
+                    fp += TREECOL_PIXELS_N;
                     n++;
                 }
 #endif
@@ -2270,6 +2329,7 @@ static size_t binary_input_float_bytes(enum iofields blocknr) /* element width o
 {
     if(blocknr == IO_POS) {return sizeof(MyInputPosFloat);}
     if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) {return sizeof(double);} /* a fixed per-element value: always double, so it round-trips exactly */
+    if(blocknr == IO_SINK_ACCRETION_DEFICIT) {return sizeof(double);}
     if(blocknr == IO_CBE_GAS_MOMENTS) {return sizeof(double);}
     if(blocknr == IO_CBE_RAD_MOMENTS) {return sizeof(double);}
     return sizeof(MyInputFloat);
@@ -2350,6 +2410,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             bytes_per_blockelement = sizeof(int);
             break;
 
@@ -2364,6 +2427,12 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
                 bytes_per_blockelement = sizeof(MyOutputFloat);
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            bytes_per_blockelement = SGCHEM_NUM_TRACKED_SPECIES * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
+            break;
+#endif
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             bytes_per_blockelement = sizeof(double); /* written and read in double precision always */
             break;
@@ -2419,11 +2488,18 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -2528,6 +2604,12 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
                 bytes_per_blockelement = (3*N_RT_FREQ_BINS) * sizeof(MyInputFloat);
             else
                 bytes_per_blockelement = (3*N_RT_FREQ_BINS) * sizeof(MyOutputFloat);
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            bytes_per_blockelement = TREECOL_PIXELS_N * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
 #endif
             break;
 
@@ -2728,6 +2810,9 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_STAGE_PROTOSTAR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_FLUIDTYPE:
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
             typekey = 0;		/* native int */
             break;
 
@@ -2739,6 +2824,7 @@ int get_datatype_in_block(enum iofields blocknr)
             typekey = 1;		/* native MyOutputFloat */
             break;
 
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             typekey = 3;		/* double, whatever the output precision */
             break;
@@ -2764,6 +2850,11 @@ int get_values_per_blockelement(enum iofields blocknr)
     int values = 0;
     switch (blocknr)
     {
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            values = SGCHEM_NUM_TRACKED_SPECIES;
+            break;
+#endif
 #ifdef GENERAL_RELATIVITY
         case IO_RHO0:
             values = 1;
@@ -2850,15 +2941,26 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_ACRB:
         case IO_SINKRAD:
         case IO_SINK_FORM_MASS:
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_SINKMDOT:
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
         case IO_ZAMS_MASS:
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
 #endif
         case IO_STAGE_PROTOSTAR:
@@ -2948,6 +3050,12 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_CBE_RAD_MOMENTS:
 #if defined(CBE_INTEGRATOR_RADIATION)
             values=CBE_INTEGRATOR_RADIATION_IO_VALUES;
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            values = TREECOL_PIXELS_N;
 #endif
             break;
 
@@ -3172,6 +3280,10 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
         case IO_RAD_FLUX:
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+#endif
+        case IO_TREECOL_DUST_COLUMN:
         case IO_EDDINGTON_TENSOR:
         case IO_SPAWNED_EJECTA_ORIGIN:
         case IO_U:
@@ -3343,6 +3455,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_ACRB:
         case IO_SINKRAD:
         case IO_SINK_FORM_MASS:
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_SINKMDOT:
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
@@ -3354,11 +3467,23 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 0; i < 6; i++) {if(i != 5) {typelist[i] = 0;}}
             return npart_in_file[5];
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            for(i = 1; i < 6; i++) {typelist[i] = 0;}
+            return ngas;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return nstars;
@@ -3426,7 +3551,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_DUST_TEMP:
-#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2))
+#if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)) || defined(SGCHEM_ACTS_ON_GAS)
             return 1;
 #endif
             break;
@@ -3905,6 +4030,16 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            return 1;
+#endif
+        case IO_SINK_ACCRETION_DEFICIT:
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+            return 1;
+#endif
+            break;
+
         case IO_SINKMDOT:
 #ifdef SINK_PARTICLES
             return 1;
@@ -3941,11 +4076,22 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            return 1;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
             return 1;
             break;
@@ -4046,6 +4192,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_PARTVEL:
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            return 1;
+#endif
+            break;
+
+        case IO_TREECOL_DUST_COLUMN:
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
             return 1;
 #endif
             break;
@@ -4454,6 +4606,14 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINK_FORM_MASS:
             strncpy(label, "SMAS", 4);
             break;	    
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            strncpy(label, "CCTA", 4);
+            break;
+#endif
+        case IO_SINK_ACCRETION_DEFICIT:
+            strncpy(label, "SADF", 4);
+            break;
         case IO_SINKMDOT:
             strncpy(label, "BHMD", 4);
             break;
@@ -4472,6 +4632,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_ZAMS_MASS:
             strncpy(label, "PSMS", 4);
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strncpy(label, "PION", 4);
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strncpy(label, "SSMD", 4);
@@ -4483,6 +4648,19 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strncpy(label, "SSRB", 4);
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+            strncpy(label, "SSEB", 4);
+            break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strncpy(label, "SSWA", 4);
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strncpy(label, "SSMB", 4);
+            break;
+#endif
+#endif
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -4557,6 +4735,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             break;
         case IO_RAD_ACCEL:
             strncpy(label, "RADA", 4);
+            break;
+        case IO_TREECOL_DUST_COLUMN:
+            strncpy(label, "TCDC", 4);
             break;
         case IO_EDDINGTON_TENSOR:
             strncpy(label, "ET", 4);
@@ -4969,6 +5150,14 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINK_FORM_MASS:
             strcpy(buf, "Sink_InitialMass");
             break;	    
+#ifdef SGCHEM_ACTS_ON_GAS
+        case IO_SGCHEM_TRACABUND:
+            strcpy(buf, "SGChemTracAbund");
+            break;
+#endif
+        case IO_SINK_ACCRETION_DEFICIT:
+            strcpy(buf, "Sink_AccretionDeficit");
+            break;
         case IO_SINKMDOT:
             strcpy(buf, "Sink_Mdot");
             break;
@@ -4987,6 +5176,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_AGE_PROTOSTAR:
             strcpy(buf, "ProtoStellarAge");
             break;
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        case IO_PHOTOIONIZED:
+            strcpy(buf, "Photoionized");
+            break;
+#endif
 #ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strcpy(buf, "SingleStarDrawnMass");
@@ -4998,6 +5192,19 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strcpy(buf, "SingleStarBirthDensity");
             break;
+#ifdef GALSF_FB_MECHANICAL
+        case IO_SINGLE_STAR_EVENT_BITS:
+            strcpy(buf, "SingleStarEventBits");
+            break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strcpy(buf, "SingleStarLastWindLogAge");
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strcpy(buf, "SingleStarBirthMass");
+            break;
+#endif
+#endif
 #endif
 #endif
         case IO_LUM_SINGLESTAR:
@@ -5054,6 +5261,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
 #endif
         case IO_PRESSURE:
             strcpy(buf, "Pressure");
+            break;
+        case IO_TREECOL_DUST_COLUMN:
+            strcpy(buf, "TreeColDustColumn");
             break;
         case IO_EDDINGTON_TENSOR:
             strcpy(buf, "EddingtonTensor");
@@ -5165,6 +5375,213 @@ void get_dataset_name_legacy_alias(enum iofields blocknr, char *buf)
 }
 
 
+
+#if (IO_COMPRESS_HDF5_LEVEL >= 2) && !defined(OUTPUT_IN_DOUBLEPRECISION)
+/* Unbiased IEEE-754 round-to-nearest-even float32 mantissa truncation keeping keep_bits of 23.
+   Keeping 7 bits zeroes the two lowest bytes (bfloat16 boundary), giving <= 0.39% relative error
+   while improving deflate throughput and compression ratio on multi-component tensors and spectra. */
+static inline void io_compress_round_float32_buffer(float *buf, size_t count, int keep_bits)
+{
+    static_assert(sizeof(MyOutputFloat) == sizeof(float) && sizeof(float) == 4 && sizeof(uint32_t) == 4,
+                  "IO_COMPRESS_HDF5 float32 rounding requires 32-bit IEEE-754 float");
+    if(keep_bits <= 0 || keep_bits >= 23 || count == 0) {return;}
+    const uint32_t drop_bits = (uint32_t)(23 - keep_bits);
+    const uint32_t mask = ~((1u << drop_bits) - 1u);
+    const uint32_t half = (1u << (drop_bits - 1u)) - 1u;
+    for(size_t i = 0; i < count; i++)
+    {
+        uint32_t b;
+        memcpy(&b, &buf[i], sizeof(b));
+        const uint32_t exp_bits = b & 0x7F800000u;
+        /* Preserve +-0, subnormals (exp==0), NaN, +-Inf (exp==0xFF), and max-exponent
+           values (exp==0xFE) that could overflow to +-Inf on round-up. */
+        if(exp_bits == 0u || exp_bits >= 0x7F000000u) {continue;}
+        b += half + ((b >> drop_bits) & 1u);
+        b &= mask;
+        memcpy(&buf[i], &b, sizeof(b));
+    }
+}
+
+/* Mantissa bits kept per (blocknr, type) for float32 HDF5 datasets.
+   - Critical fields (Positions, Masses, StellarFormationTime, Hermite, all PartType5 sinks,
+     all PartType4 stars except Metallicity — stars are a small fraction of particles and their
+     kinematics/potentials are used directly in post-processing) and any unclassified default
+     block stay lossless (23).
+   - Level 2 (default): rounds Metallicity (10b) and strictly non-restart-authoritative diagnostic
+     or startup-recomputed blocks (7b), keeping Potential and all evolved read_ic.cc state lossless.
+   - Level 3 (opt-in aggressive): additionally rounds evolved float32 fields (10b core kinematics/
+     thermo, 7b B-field/chemistry/Z/Potential, 6b CR energy/photons/tidal, 5b closure/slopes/diffusivity). */
+static inline int io_compress_keep_mantissa_bits(enum iofields blocknr, int type)
+{
+    if(type == 5) {return 23;}
+    if(type == 4 && blocknr != IO_Z) {return 23;}
+
+    switch(blocknr)
+    {
+        /* Always lossless even if stored as float32 */
+        case IO_POS:
+        case IO_HERMITE_POS:
+        case IO_HERMITE_VEL:
+        case IO_MASS:
+        case IO_AGE:
+            return 23;
+
+        /* Metallicity: 10b (~3 significant digits) at Level 2, 7b at Level 3 */
+        case IO_Z:
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 7 : 10;
+
+        /* Non-restart diagnostic / closure / rate / gradient blocks (ignored by read_ic.cc,
+           or algebraically recomputed on startup from E & F for M1/FLD/isotropic EddingtonTensor):
+           7b (<= 0.39%) at Level 2, 5b (<= 1.56%) at Level 3 */
+#if !defined(RT_OTVET) && !defined(CBE_INTEGRATOR_RADIATION)
+        case IO_EDDINGTON_TENSOR:
+#endif
+        case IO_COSMICRAY_KAPPA:
+        case IO_GRADRHO:
+        case IO_GRADVEL:
+        case IO_GRADMAG:
+        case IO_GRADPHI:
+        case IO_DIVB:
+        case IO_VDIV:
+        case IO_VORT:
+        case IO_ABVC:
+        case IO_AMDC:
+        case IO_PHI:
+        case IO_AMBIPOLAR:
+        case IO_OHMIC:
+        case IO_HALL:
+        case IO_COOLRATE:
+        case IO_CRATE:
+        case IO_HRATE:
+        case IO_NHRATE:
+        case IO_HHRATE:
+        case IO_MCRATE:
+        case IO_DCRATE:
+        case IO_PHRATE:
+        case IO_MACHNUM:
+        case IO_SHOCKMACHNUM:
+        case IO_VSTURB_DISS:
+        case IO_VSTURB_DRIVE:
+        case IO_TURB_DIFF_COEFF:
+        case IO_DYNERROR:
+        case IO_DYNERRORDEFAULT:
+        case IO_DTENTR:
+        case IO_TSTP:
+        case IO_RAD_ACCEL:
+        case IO_TREECOL_DUST_COLUMN:
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 5 : 7;
+
+        /* Non-restart structural / thermodynamic diagnostic blocks (ignored by read_ic.cc):
+           7b (<= 0.39%) at Level 2, 6b (<= 0.78%) at Level 3 */
+        case IO_TIDALTENSORPS:
+        case IO_ACCEL:
+        case IO_HYDROACCEL:
+        case IO_PRESSURE:
+        case IO_EOSCS:
+        case IO_SFR:
+        case IO_HSMS:
+        case IO_SOFT:
+        case IO_AGS_RHO:
+        case IO_AGS_QPT:
+        case IO_AGS_PSI_RE:
+        case IO_AGS_PSI_IM:
+        case IO_DUST_TO_GAS:
+        case IO_DENS_AROUND_STAR:
+        case IO_DELAY_TIME_HII:
+        case IO_CHIMES_MU:
+        case IO_CHIMES_REDUCED:
+        case IO_CHIMES_NH:
+        case IO_CHIMES_STAR_SIGMA:
+        case IO_CHIMES_FLUX_G0:
+        case IO_CHIMES_FLUX_ION:
+#ifdef GENERAL_RELATIVITY
+        case IO_RHO0:
+        case IO_METRIC:
+#endif
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 6 : 7;
+
+        /* Evolved state read back by read_ic.cc (plus Potential to avoid halo-center ties):
+           lossless at Level 2, opt-in rounded at Level 3 */
+        case IO_COSMICRAY_SLOPES:
+#if defined(RT_OTVET) || defined(CBE_INTEGRATOR_RADIATION)
+        case IO_EDDINGTON_TENSOR:
+#endif
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 5 : 23;
+
+        case IO_COSMICRAY_ENERGY:
+        case IO_COSMICRAY_ALFVEN:
+        case IO_RADGAMMA:
+        case IO_RAD_FLUX:
+        case IO_RAD_OPACITY:
+        case IO_RAD_TEMP:
+        case IO_DUST_TEMP:
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 6 : 23;
+
+        case IO_BFLD:
+        case IO_POT:
+        case IO_NONIDEAL_FLUX:
+        case IO_MOLECULARFRACTION:
+        case IO_HII:
+        case IO_HeI:
+        case IO_HeII:
+        case IO_grHI:
+        case IO_grHII:
+        case IO_grHM:
+        case IO_grHeI:
+        case IO_grHeII:
+        case IO_grHeIII:
+        case IO_grH2I:
+        case IO_grH2II:
+        case IO_grDI:
+        case IO_grDII:
+        case IO_grHDI:
+        case IO_EOSTEMP:
+        case IO_CHIMES_ABUNDANCES:
+        case IO_DUSTCHEMZMET:
+        case IO_DUSTCHEMSPECIESMET:
+        case IO_ISMDUSTCHEMMOL:
+        case IO_DUSTCHEMGRAINBINNUMBERS:
+        case IO_DUSTCHEMGRAINBINMASS:
+        case IO_AGS_HKERN:
+        case IO_AGS_ZETA:
+        case IO_TURB_DYNAMIC_COEFF:
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 7 : 23;
+
+        case IO_VEL:
+        case IO_RHO:
+        case IO_U:
+        case IO_KERNELRADIUS:
+        case IO_NE:
+        case IO_NH:
+        case IO_PARTVEL:
+        case IO_GRAINSIZE:
+        case IO_GRAIN_COMPOSITION:
+        case IO_UNSPMASS:
+        case IO_UNSPJETMASS:
+        case IO_SINK_DIST:
+        case IO_DELAYTIME:
+        case IO_EOSABAR:
+        case IO_EOSYE:
+        case IO_EOS_STRESS_TENSOR:
+        case IO_EOS_RECENT_YIELD_MEMORY:
+        case IO_EOS_STRENGTH_FRACTION:
+        case IO_CBE_MOMENTS:
+        case IO_DAMAGE_POROSITY_DAMAGE:
+        case IO_DAMAGE_POROSITY_DISTENTION:
+        case IO_DAMAGE_POROSITY_ACTVCRACKS:
+#ifdef TWO_TEMPERATURE_PLASMA
+        case IO_TWOTEMP_TE:
+#endif
+#ifdef NUCLEAR_NETWORK
+        case IO_NUCLEAR_COMPOSITION:
+#endif
+            return (IO_COMPRESS_HDF5_LEVEL >= 3) ? 10 : 23;
+
+        default:
+            return 23;
+    }
+}
+#endif
 
 /*! This function writes a snapshot file containing the data from processors
  *  'writeTask' to 'lastTask'. 'writeTask' is the one that actually writes.
@@ -5474,7 +5891,7 @@ void write_file(char *fname, int writeTask, int lastTask)
 
                             get_dataset_name(blocknr, buf);
                             hdf5_dataspace_in_file = H5Screate_simple(rank, dims, NULL);
-#ifndef IO_COMPRESS_HDF5
+#if (IO_COMPRESS_HDF5_LEVEL <= 0)
                             hdf5_dataset = H5Dcreate(hdf5_grp[type], buf, hdf5_datatype, hdf5_dataspace_in_file, H5P_DEFAULT);
 #else
                             if(dims[0] > 10)
@@ -5547,6 +5964,17 @@ void write_file(char *fname, int writeTask, int lastTask)
                                         dims[1] = get_values_per_blockelement(blocknr);
                                         if(dims[1] == 1) {rank = 1;} else {rank = 2;}
                                         hdf5_dataspace_memory = H5Screate_simple(rank, dims, NULL);
+
+#if (IO_COMPRESS_HDF5_LEVEL >= 2) && !defined(OUTPUT_IN_DOUBLEPRECISION)
+                                        if(ntot_type[type] > 10 && get_datatype_in_block(blocknr) == 1)
+                                        {
+                                            const int keep_bits = io_compress_keep_mantissa_bits(blocknr, type);
+                                            if(keep_bits < 23)
+                                            {
+                                                io_compress_round_float32_buffer((float *) CommBuffer, (size_t) pc * (size_t) dims[1], keep_bits);
+                                            }
+                                        }
+#endif
 
                                         hdf5_status = H5Dwrite(hdf5_dataset, hdf5_datatype, hdf5_dataspace_memory, hdf5_dataspace_in_file, H5P_DEFAULT, CommBuffer);
 
@@ -5739,6 +6167,12 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
 
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Flag_DoublePrecision", H5T_NATIVE_INT, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_INT, &header.flag_doubleprecision); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
+
+#if (IO_COMPRESS_HDF5_LEVEL > 0)
+    {int ivar = IO_COMPRESS_HDF5_LEVEL; hdf5_dataspace = H5Screate(H5S_SCALAR);
+        hdf5_attribute = H5Acreate(handle, "IO_Compress_Level", H5T_NATIVE_INT, hdf5_dataspace, H5P_DEFAULT);
+        H5Awrite(hdf5_attribute, H5T_NATIVE_INT, &ivar); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
+#endif
 
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Flag_IC_Info", H5T_NATIVE_INT, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_INT, &header.flag_ic_info); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
@@ -5969,7 +6403,7 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.CosmicRay_SNeFraction); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif
 
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "HIIRegion_fLum_Coupled", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.HIIRegion_fLum_Coupled); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 #endif

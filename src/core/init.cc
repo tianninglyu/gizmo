@@ -14,6 +14,11 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include <algorithm>
+#include <vector>
+#include "../hydro/regular_grid_hydro.h"
+#endif
 
 
 /*! \file init.c
@@ -210,7 +215,7 @@ void init(void)
     for(j=0;j<NUM_METAL_SPECIES;j++) {All.SolarAbundances[j]=0;} // initialize all to zero
     All.SolarAbundances[0]=0.02;        // all metals (by mass); present photospheric abundances from Asplund et al. 2009 (Z=0.0134, proto-solar=0.0142) in notes;
     //   also Anders+Grevesse 1989 (older, but hugely-cited compilation; their Z=0.0201, proto-solar=0.0213)
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* whoever carries the 10 element slots needs their solar values */
     All.SolarAbundances[1]=0.28;    // He  (10.93 in units where log[H]=12, so photospheric mass fraction -> Y=0.2485 [Hydrogen X=0.7381]; Anders+Grevesse Y=0.2485, X=0.7314), with proto-solar Y=0.27
     All.SolarAbundances[2]=3.26e-3; // C   (8.43 -> 2.38e-3, AG=3.18e-3); proto-solar from Asplund=8.47 -> 2.53e-3
     All.SolarAbundances[3]=1.32e-3; // N   (7.83 -> 0.70e-3, AG=1.15e-3); PS=7.87->7.41e-4
@@ -238,11 +243,11 @@ void init(void)
 #endif
     /* assign other ID parameters needed: before any initialization-time random draw, which is keyed on them */
 
-    if(RestartFlag==0) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
+    if(RestartFlag==0 && !KEEP_CHILD_IDS_FROM_FILE) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
 #ifdef NO_CHILD_IDS_IN_ICS
     if(RestartFlag != 1) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
 #endif
-
+    if(RestartFlag == 0 || RestartFlag == 2) {check_child_identities();} /* star-forming builds: (ID, child number) unique, IC rewritten under KEEP_CHILD_IDS_IN_ICS; empty otherwise */
     for(i = 0; i < NumPart; i++)	/*  start-up initialization */
     {
         P[i].GravAccel = {};
@@ -279,6 +284,9 @@ void init(void)
 
 #ifdef PMGRID
         P[i].GravPM = {};
+#endif
+#ifdef KETJU_REGULARIZATION
+        ketju_init_particle(i);
 #endif
         P[i].Ti_begstep = 0;
         P[i].Ti_current = (integertime)0;
@@ -379,7 +387,7 @@ void init(void)
 #endif
 #ifdef GALSF_FB_MECHANICAL
             int k; for(k=0;k<AREA_WEIGHTED_SUM_ELEMENTS;k++) {P[i].Area_weighted_sum[k] = 0;}
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
             P[i].MassReturn_ThisTimeStep = 0;
 #ifdef GALSF_FB_FIRE_RPROCESS
             P[i].RProcessEvent_ThisTimeStep = 0;
@@ -671,7 +679,8 @@ void init(void)
             P[i].do_gas_search_this_timestep = 1;
 #endif 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
-            if(RestartFlag != 1) {P[i].Sink_AccretionDeficit = 0;}
+            /* HDF5 snapshot reads restore the deficit, defaulting to zero on older files. */
+            if(RestartFlag != 1 && !snapshot_reads_sink_accretion_deficit()) {P[i].Sink_AccretionDeficit = 0;}
 #endif
         }
 #endif
@@ -704,9 +713,33 @@ void init(void)
         CellP[i].InternalEnergy_FromIR_Pending = 0;
 #endif
         CellP[i].FaceClosureError = 0;
+        if(RestartFlag == 0) {
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+            CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+            for(int ka = 0; ka < 3; ka++) {
+                for(int kb = 0; kb < 3; kb++) {
+                    CellP[i].FaceClosureG[ka][kb] = (ka == kb) ? 1.0 : 0.0;
+                    CellP[i].FaceClosureLambda[ka][kb] = 0.0;
+                }
+            }
+#endif
+#endif
+        }
 #ifdef GENERAL_RELATIVITY
         set_metric_coefficients(P[i].Pos, &(CellP[i].gr));
         CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0; CellP[i].DtVolume = 0; CellP[i].InversionKeptU = 0;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        CellP[i].DtVolume = 0;
+        CellP[i].dVolume = 0;
+        if((RestartFlag == 2 || RestartFlag == 0) && CellP[i].Density > 0) {
+            CellP[i].Volume_ExplicitInt = P[i].Mass / CellP[i].Density;
+            CellP[i].Volume_Pred = CellP[i].Volume_ExplicitInt;
+        } else {
+            CellP[i].Volume_ExplicitInt = 0;
+            CellP[i].Volume_Pred = 0;
+        }
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
         CellP[i].KernelDensityForVolumeRelaxation = 0; /* set by the first density pass */
@@ -721,6 +754,13 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        CellP[i].dHydroMomentum = {};
+        CellP[i].dHydroEnergy = 0;
+#ifdef METALS
+        for(int k_rg = 0; k_rg < NUM_METAL_SPECIES; k_rg++) {CellP[i].dMetalMass[k_rg] = 0;}
+#endif
+#endif
 #endif
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
@@ -777,6 +817,9 @@ void init(void)
 #endif
 
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        CellP[i].MetalExchangeNumPairs = 0;
+#endif
 #ifdef TURB_DIFFUSION
         CellP[i].TD_DiffCoeff = 0;
 
@@ -874,6 +917,9 @@ void init(void)
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
         CellP[i].DelayTimeHII = 0;
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+        CellP[i].PhotoionizedUntil = 0; /* not read back: the next solve marks */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
         CellP[i].DelayTimeCoolingSNe = 0;
@@ -1130,7 +1176,15 @@ void init(void)
 
     All.Ti_Current = 0;
 
+#ifdef HYDRO_PSEUDOSPECTRAL
+    gizmo_pseudospectral_init(); /* the pseudospectral solver owns the static grid: its own lattice check, spacing, cell volume and kernel radius */
+#else
+#ifdef HYDRO_REGULAR_GRID
+    init_regular_grid_geometry();
+#endif
+
     if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
+#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     if(RestartFlag != 3 && RestartFlag != 5) {ags_setup_smoothinglengths();}
@@ -1222,10 +1276,12 @@ void init(void)
 
 
 
+#ifndef HYDRO_PSEUDOSPECTRAL
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.
        Here we only need the post-density cleanup since no gradients/hydro follow. */
     density();
     if(NTask > 1) {ghost_exchange_cleanup();}
+#endif
 
     /* Seed the per-particle ForceSoftening cache for ALL particles loaded from
      * the IC.  This populates the single-source-of-truth value read by both CPU
@@ -1241,6 +1297,9 @@ void init(void)
         int k __attribute__((unused)) = 0;
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
         CellP[i].recent_refinement_flag = 0; // always initialize to zero, no recent refinements
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+        CellP[i].SingleStarSFCooldown = 0; CellP[i].SingleStarSpawnBlock = 0; /* not in snapshots: a start from one has no cooldown */
+#endif
 
         // re-match the predicted and initial velocities and B-field values, just to be sure //
         CellP[i].VelPred = P[i].Vel;
@@ -1294,6 +1353,13 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        CellP[i].dHydroMomentum = {};
+        CellP[i].dHydroEnergy = 0;
+#ifdef METALS
+        for(int k_rg = 0; k_rg < NUM_METAL_SPECIES; k_rg++) {CellP[i].dMetalMass[k_rg] = 0;}
+#endif
+#endif
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
         P[i].AGS_zeta = 0;
@@ -1555,6 +1621,152 @@ void check_omega(void)
  *  of the kernel length is provided to the function density(), which will
  *  then iterate if needed to find the right kernel length.
  */
+#ifdef HYDRO_REGULAR_GRID
+void init_regular_grid_geometry(void)
+{
+    All.RegularGridDx[0] = All.RegularGridDx[1] = All.RegularGridDx[2] = 0.0;
+    All.RegularGridCellVol = 0.0;
+    All.RegularGridKernelRadius = 0.0;
+    if(All.TotN_gas <= 0) {
+        gizmo_gpu_sync_all();
+        return;
+    }
+
+    const double box_len[3] = {boxSize_X, boxSize_Y, boxSize_Z}; /* BOX_LONG_* apply with and without periodic boundaries */
+
+    double cmin_loc_all[3] = { MAX_REAL_NUMBER,  MAX_REAL_NUMBER,  MAX_REAL_NUMBER};
+    double cmax_loc_all[3] = {-MAX_REAL_NUMBER, -MAX_REAL_NUMBER, -MAX_REAL_NUMBER};
+    for(int i = 0; i < N_gas; ++i) {
+        if(P[i].Type == 0 && P[i].Mass > 0) {
+            for(int d = 0; d < NUMDIMS; ++d) {
+                const double x = (double)P[i].Pos[d];
+                if(x < cmin_loc_all[d]) { cmin_loc_all[d] = x; }
+                if(x > cmax_loc_all[d]) { cmax_loc_all[d] = x; }
+            }
+        }
+    }
+    double cmin_all[3] = {0.0, 0.0, 0.0}, cmax_all[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(cmin_loc_all, cmin_all, 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(cmax_loc_all, cmax_all, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    double axis_span[3] = {1.0, 1.0, 1.0};
+    for(int d = 0; d < NUMDIMS; ++d) {
+        axis_span[d] = (box_len[d] > 0.0) ? DMAX(box_len[d], cmax_all[d] - cmin_all[d])
+                                          : DMAX(1.0e-30, cmax_all[d] - cmin_all[d]);
+    }
+
+    for(int d = 0; d < NUMDIMS; ++d) {
+        const double cmin = cmin_all[d];
+        const double cmax = cmax_all[d];
+        const double span = axis_span[d];
+        /* Keep plane-deduplication tolerance comfortably above single-precision
+         * float ULP (FLT_EPSILON * coordinate scale) while remaining << expected
+         * cell spacing dx_est so single-precision ICs never split a grid plane. */
+        const double coord_scale = DMAX(span, DMAX(fabs(cmin), fabs(cmax)));
+        const double dx_est = span / pow((double)DMAX(1LL, (long long)All.TotN_gas), 1.0 / (double)NUMDIMS);
+        const double float_ulp = 1.1920929e-7 * coord_scale;
+        const double tol = DMIN(0.1 * dx_est, DMAX(16.0 * float_ulp, 1.0e-4 * dx_est));
+
+        std::vector<double> coords;
+        coords.reserve((size_t)N_gas);
+        for(int i = 0; i < N_gas; ++i) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                coords.push_back((double)P[i].Pos[d]);
+            }
+        }
+        std::sort(coords.begin(), coords.end());
+        std::vector<double> uniq_loc;
+        for(double x : coords) {
+            if(uniq_loc.empty() || fabs(x - uniq_loc.back()) > tol) {
+                uniq_loc.push_back(x);
+            }
+        }
+
+        int n_loc = (int)uniq_loc.size();
+        std::vector<int> counts(NTask, 0), displs(NTask, 0);
+        MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        long long total_gather = 0;
+        for(int r = 0; r < NTask; ++r) {
+            if(total_gather <= 2000000) { displs[r] = (int)total_gather; }
+            total_gather += counts[r];
+        }
+
+        double dx_d = 0.0;
+        if(total_gather > 0 && total_gather <= 2000000) {
+            std::vector<double> all_c((size_t)total_gather);
+            MPI_Allgatherv(uniq_loc.data(), n_loc, MPI_DOUBLE,
+                           all_c.data(), counts.data(), displs.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+            std::sort(all_c.begin(), all_c.end());
+            std::vector<double> uniq_glob;
+            for(double x : all_c) {
+                if(uniq_glob.empty() || fabs(x - uniq_glob.back()) > tol) {
+                    uniq_glob.push_back(x);
+                }
+            }
+            const size_t n_planes = uniq_glob.size();
+            if(n_planes >= 2) {
+#ifdef BOX_PERIODIC
+                if(box_len[d] > 0.0) {
+                    dx_d = box_len[d] / (double)n_planes;
+                } else
+#endif
+                {
+                    dx_d = (uniq_glob.back() - uniq_glob.front()) / (double)(n_planes - 1);
+                }
+            }
+        }
+        if(!(dx_d > 0.0)) {
+            /* Large-grid (>2M gathered planes) fallback without any cubic-cell
+             * assumption: reduce the minimum positive consecutive plane spacing
+             * along axis d across all ranks in O(1) MPI communication. */
+            double min_gap_loc = MAX_REAL_NUMBER;
+            for(size_t k = 1; k < uniq_loc.size(); ++k) {
+                const double gap = uniq_loc[k] - uniq_loc[k - 1];
+                if(gap > tol && gap < min_gap_loc) { min_gap_loc = gap; }
+            }
+            double min_gap_glob = MAX_REAL_NUMBER;
+            MPI_Allreduce(&min_gap_loc, &min_gap_glob, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            if(min_gap_glob < 0.5 * MAX_REAL_NUMBER && min_gap_glob > tol) {
+#ifdef BOX_PERIODIC
+                if(box_len[d] > 0.0) {
+                    const long long n_est = llround(box_len[d] / min_gap_glob);
+                    if(n_est >= 2 && fabs(box_len[d] / (double)n_est - min_gap_glob) < 0.05 * min_gap_glob) {
+                        dx_d = box_len[d] / (double)n_est;
+                    }
+                }
+#endif
+                if(!(dx_d > 0.0)) { dx_d = min_gap_glob; }
+            }
+        }
+        if(!(dx_d > 0.0)) {
+            double vol_est = 1.0;
+            for(int k = 0; k < NUMDIMS; ++k) {
+                vol_est *= axis_span[k];
+            }
+            dx_d = pow(vol_est / (double)All.TotN_gas, 1.0 / (double)NUMDIMS);
+        }
+        All.RegularGridDx[d] = dx_d;
+    }
+
+    double cell_vol = 1.0;
+    for(int d = 0; d < NUMDIMS; ++d) {
+        cell_vol *= All.RegularGridDx[d];
+    }
+    All.RegularGridCellVol = cell_vol;
+    All.RegularGridKernelRadius = gizmo_regular_grid::compact_kernel_radius(
+        All.RegularGridDx, NUMDIMS, HYDRO_REGULAR_GRID_LIMITER);
+    gizmo_gpu_sync_all();
+
+    if(ThisTask == 0) {
+        printf("HYDRO_REGULAR_GRID initialized: dx=(%g, %g, %g), V_cell=%g, h_compact=%g (limiter=%d, static=%d, conserved=%d)\n",
+               All.RegularGridDx[0], All.RegularGridDx[1], All.RegularGridDx[2],
+               All.RegularGridCellVol, All.RegularGridKernelRadius,
+               (int)HYDRO_REGULAR_GRID_LIMITER, (int)HYDRO_REGULAR_GRID_STATIC,
+               (int)HYDRO_REGULAR_GRID_CONSERVED_UPDATE);
+    }
+}
+#endif
+
 void setup_smoothinglengths(void)
 {
     int i, no, p;
@@ -1633,11 +1845,20 @@ void setup_smoothinglengths(void)
 #ifdef GRAIN_FLUID
     if(RestartFlag==0 || RestartFlag==2) {for(i=0;i<NumPart;i++) {P[i].KernelRadius *= pow(2.,1./NUMDIMS);}} /* very rough correction assuming comparable numbers of dust and gas elements */
 #endif
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    if((RestartFlag == 0 || RestartFlag == 2) && All.RegularGridKernelRadius > 0.0) {
+        for(i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0) { P[i].KernelRadius = All.RegularGridKernelRadius; }
+        }
+    }
+#endif
 
+#ifndef HYDRO_PSEUDOSPECTRAL
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.
        Here we only need the post-density cleanup since no gradients/hydro follow. */
     density();
     if(NTask > 1) {ghost_exchange_cleanup();}
+#endif
 }
 
 
@@ -1806,3 +2027,165 @@ int compare_IDs(const void *a, const void *b)
     if(*((MyIDType *) a) > *((MyIDType *) b)) {return +1;}
     return 0;
 }
+
+#ifdef GALSF /* star-forming builds only: other builds keep trunk's child numbers */
+/* Start-up check of the child identities (gizmo_assign_child_identity). Every start: (ID, child number, type) of all particles sorted
+   over all tasks (24 B per particle, as hbt_fof_check_keys); repeated keys are counted, and gas cells whose number lies outside their own
+   range (first free bit p < 63 and child >> p != 0: a cell the old rule rolled over, or a bad file) are counted. Only gas cells make
+   children, so repeats among gas cells and cells outside their range give a warning with what to do about it;
+   other repeats are reported. Cells rolled over to a number below 2^p cannot be seen. Under KEEP_CHILD_IDS_IN_ICS a fresh start
+   always rewrites the IC (convert_old_child_identities), since a key of another particle can lie in a gas cell's future range. */
+struct child_id_key {MyIDType id, child; int type;};
+struct child_id_key_ends {child_id_key first, last; int n;};
+static int child_id_key_cmp(const void *a, const void *b)
+{
+    const child_id_key *x = (const child_id_key *) a, *y = (const child_id_key *) b;
+    if(x->id != y->id) {return (x->id < y->id) ? -1 : 1;}
+    if(x->child != y->child) {return (x->child < y->child) ? -1 : 1;}
+    return (x->type > y->type) - (x->type < y->type);
+}
+static inline int child_id_stamped(int i)
+{
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1) {return 1;} /* ID_generation holds the sink's ID */
+#endif
+    return 0;
+}
+#if defined(CONVERT_OLD_CHILD_IDS) || (defined(KEEP_CHILD_IDS_IN_ICS) && !defined(BOX_BND_PARTICLES)) /* KEEP: ICs rewritten uniquely */
+/* One-time conversion of state written by the old rule (generation back to 0 above 30): every repeat after the first gets a top-bit
+   number (order: type, formation time, then a hash of position and mass, so the choice does not follow the domain decomposition), and
+   gas cells whose first free bit is below 31 move to bit 31, or to the top-bit range (63) if their ID already has a number >= 2^31.
+   From an IC (KEEP) also gas cells at bit 31..62 of such an ID move to 63 (counter kept): their next coded child could be that number.
+   Top-bit numbers are a hash of the parent plus a counter: unique with probability only, and without a recoverable parent. */
+struct child_id_rec {MyIDType id, child; double age; uint64_t tie; int type, task, index, rank, high;};
+struct child_id_ends {MyIDType id0, c0, id1, c1; long long n1; int n, high0, high1;};
+static int child_id_cmp_key(const void *a, const void *b)
+{
+    const child_id_rec *x = (const child_id_rec *) a, *y = (const child_id_rec *) b;
+    if(x->id != y->id) {return (x->id < y->id) ? -1 : 1;}
+    if(x->child != y->child) {return (x->child < y->child) ? -1 : 1;}
+    if(x->type != y->type) {return (x->type < y->type) ? -1 : 1;}
+    if(x->age != y->age) {return (x->age < y->age) ? -1 : 1;}
+    if(x->tie != y->tie) {return (x->tie < y->tie) ? -1 : 1;}
+    if(x->task != y->task) {return (x->task < y->task) ? -1 : 1;}
+    return (x->index > y->index) - (x->index < y->index);
+}
+static int child_id_cmp_origin(const void *a, const void *b)
+{
+    const child_id_rec *x = (const child_id_rec *) a, *y = (const child_id_rec *) b;
+    if(x->task != y->task) {return (x->task < y->task) ? -1 : 1;}
+    return (x->index > y->index) - (x->index < y->index);
+}
+static void convert_old_child_identities(int from_ic)
+{
+    const uint64_t high_bit = (uint64_t) 1 << 31;
+    child_id_rec *r = (child_id_rec *) mymalloc("child_id_rec", (NumPart > 0 ? NumPart : 1) * sizeof(child_id_rec));
+    child_id_ends *e = (child_id_ends *) mymalloc("child_id_ends", NTask * sizeof(child_id_ends));
+    for(int i = 0; i < NumPart; i++)
+    {
+        uint64_t h = 0, b; for(int k = 0; k < 3; k++) {const double x = P[i].Pos[k]; memcpy(&b, &x, sizeof(b)); h = gizmo_rng_combine(h, b);}
+        double m = P[i].Mass; memcpy(&b, &m, sizeof(b));
+        r[i].id = P[i].ID; r[i].child = P[i].ID_child_number; r[i].type = P[i].Type; r[i].task = ThisTask; r[i].index = i; r[i].rank = 0;
+        r[i].high = ((uint64_t) P[i].ID_child_number >= high_bit); r[i].age = 0; r[i].tie = gizmo_rng_combine(h, b);
+        if(P[i].Type == 4) {r[i].age = P[i].StellarAge;}
+    }
+    parallel_sort(r, NumPart, sizeof(child_id_rec), child_id_cmp_key);
+    child_id_ends me; memset(&me, 0, sizeof(me)); me.n = NumPart;
+    if(NumPart > 0)
+    {
+        me.id0 = r[0].id; me.c0 = r[0].child; me.id1 = r[NumPart - 1].id; me.c1 = r[NumPart - 1].child;
+        for(int i = 0; i < NumPart; i++) {me.high0 |= (r[i].id == me.id0) * r[i].high; me.high1 |= (r[i].id == me.id1) * r[i].high; me.n1 += (r[i].id == me.id1 && r[i].child == me.c1);}
+    }
+    MPI_Allgather(&me, sizeof(me), MPI_BYTE, e, sizeof(me), MPI_BYTE, MPI_COMM_WORLD);
+    long long before = 0; int high0 = 0, high1 = 0; /* keys of my first key on earlier tasks; a number >= 2^31 in my first / last ID anywhere */
+    for(int t = 0; t < NTask; t++)
+    {
+        if(e[t].n == 0 || NumPart == 0) {continue;}
+        if(t < ThisTask && e[t].id1 == me.id0 && e[t].c1 == me.c0) {before += e[t].n1;}
+        high0 |= (e[t].id0 == me.id0 && e[t].high0) || (e[t].id1 == me.id0 && e[t].high1);
+        high1 |= (e[t].id0 == me.id1 && e[t].high0) || (e[t].id1 == me.id1 && e[t].high1);
+    }
+    long long n[4] = {0, 0, 0, 0}, ntot[4]; /* renamed, moved to bit 31, moved to the top-bit range, ties left to the task order */
+    for(int a = 0, b; a < NumPart; a = b)
+    {
+        int h = 0; for(b = a; b < NumPart && r[b].id == r[a].id; b++) {h |= r[b].high;}
+        h |= (r[a].id == me.id0 && high0) || (r[a].id == me.id1 && high1);
+        for(int i = a; i < b; i++)
+        {
+            r[i].high = h;
+            r[i].rank = (i > a && r[i].child == r[i - 1].child) ? r[i - 1].rank + 1 : ((i == 0 && r[i].child == me.c0) ? (int) before : 0);
+            if(i > a && r[i].child == r[i - 1].child && r[i].type == r[i - 1].type && r[i].age == r[i - 1].age && r[i].tie == r[i - 1].tie) {n[3]++;}
+        }
+    }
+    parallel_sort(r, NumPart, sizeof(child_id_rec), child_id_cmp_origin);
+    for(int i = 0; i < NumPart; i++)
+    {
+        if(child_id_stamped(i)) {continue;}
+        if(r[i].rank > 0)
+        {
+            const uint64_t base = gizmo_rng_particle_identity((uint64_t) r[i].id, (uint64_t) r[i].child, 0) >> 1;
+            P[i].ID_child_number = (MyIDType) (((uint64_t) 1 << 63) | ((base + ((uint64_t) 1 << 24) + (uint64_t) r[i].rank) & (((uint64_t) 1 << 63) - 1)));
+            P[i].ID_generation = 63; n[0]++;
+        }
+        else if(P[i].Type == 0 && (((uint64_t) P[i].ID_generation) & 63) < 31) {P[i].ID_generation = r[i].high ? 63 : 31; n[r[i].high ? 2 : 1]++;}
+        else if(from_ic && P[i].Type == 0 && r[i].high && (((uint64_t) P[i].ID_generation) & 63) < 63) {P[i].ID_generation |= 63; n[2]++;}
+    }
+    myfree(e); myfree(r);
+    MPI_Allreduce(n, ntot, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(from_ic) {if(ThisTask == 0) {printf("Child IDs: initial conditions rewritten uniquely: %lld particles (%lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld to the top-bit range); %lld ties decided by task order\n", ntot[0] + ntot[1] + ntot[2], ntot[0], ntot[1], ntot[2], ntot[3]); } return;}
+    if(ThisTask == 0) {printf("Child IDs: converted from the old rule: %lld repeated keys renamed into the top-bit range, %lld gas cells moved to bit 31, %lld gas cells to the top-bit range (their ID has a number >= 2^31; their children get top-bit numbers from now on); %lld ties decided by task order\n", ntot[0], ntot[1], ntot[2], ntot[3]);}
+    if(ThisTask == 0) {printf("WARNING: CONVERT_OLD_CHILD_IDS is on: it is meant for the first start from data of the old rule only; build without it for later starts\n");}
+}
+#endif
+void check_child_identities(void)
+{
+    int convert __attribute__((unused)) = 0;
+#ifdef CONVERT_OLD_CHILD_IDS
+    convert = (RestartFlag == 1 || RestartFlag == 2);
+#endif
+    long long n[3] = {0, 0, 0}, ntot[3]; /* repeated keys, repeats among gas cells, gas cells outside their range */
+    for(int i = 0; i < NumPart; i++)
+    {
+        const int p = (int) (((uint64_t) P[i].ID_generation) & 63);
+        if(P[i].Type == 0 && !child_id_stamped(i) && p < 63 && (((uint64_t) P[i].ID_child_number) >> p) != 0)
+            {if(n[2] < 10) {printf("Task %d: gas cell outside its range: ID %llu child number %llu generation %llu\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number, (unsigned long long) P[i].ID_generation);} n[2]++;}
+    }
+    child_id_key *k = (child_id_key *) mymalloc("child_id_key", (NumPart > 0 ? NumPart : 1) * sizeof(child_id_key));
+    child_id_key_ends *e = (child_id_key_ends *) mymalloc("child_id_key_ends", NTask * sizeof(child_id_key_ends));
+    for(int i = 0; i < NumPart; i++) {k[i].id = P[i].ID; k[i].child = P[i].ID_child_number; k[i].type = P[i].Type;}
+    parallel_sort(k, NumPart, sizeof(child_id_key), child_id_key_cmp);
+    child_id_key_ends me; memset(&me, 0, sizeof(me)); me.n = NumPart;
+    if(NumPart > 0) {me.first = k[0]; me.last = k[NumPart - 1];}
+    MPI_Allgather(&me, sizeof(me), MPI_BYTE, e, sizeof(me), MPI_BYTE, MPI_COMM_WORLD);
+    child_id_key prev; int have_prev = 0; /* the last key of the nearest earlier task that has particles */
+    for(int t = ThisTask - 1; t >= 0 && NumPart > 0; t--) {if(e[t].n > 0) {prev = e[t].last; have_prev = 1; break;}}
+    for(int i = 0; i < NumPart; i++)
+    {
+        const child_id_key *q = (i > 0) ? &k[i - 1] : (have_prev ? &prev : NULL);
+        if(q && q->id == k[i].id && q->child == k[i].child)
+        {
+            if(n[0] < 10) {printf("Task %d: repeated particle key: ID %llu child number %llu (type %d)\n", ThisTask, (unsigned long long) k[i].id, (unsigned long long) k[i].child, k[i].type);}
+            n[0]++; n[1] += (q->type == 0 && k[i].type == 0);
+        }
+    }
+    myfree(e); myfree(k);
+    MPI_Allreduce(n, ntot, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0) {printf("Child IDs: %lld repeated (ID, child number) keys among %lld particles, %lld of them among gas cells; %lld gas cells outside their range\n", ntot[0], (long long) All.TotNumPart, ntot[1], ntot[2]);}
+#if defined(KEEP_CHILD_IDS_IN_ICS) && !defined(BOX_BND_PARTICLES)
+    if(RestartFlag == 0) {convert_old_child_identities(1); return;} /* every gas cell gets a range no existing key lies in */
+#endif
+#ifdef CONVERT_OLD_CHILD_IDS
+    if(convert) {convert_old_child_identities(0); return;}
+#endif
+#if !defined(BOX_BND_PARTICLES) && !defined(SINK_WIND_SPAWN) /* these two give particles one shared ID by design */
+    if(ThisTask == 0 && RestartFlag == 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: the initial conditions repeat the identity of gas cells, or give a cell a child number outside its range, so the child numbers of split cells and new stars can repeat. The run itself is not affected; to follow particles by their IDs give every particle its own ID (or ASSIGN_NEW_IDS), or use KEEP_CHILD_IDS_IN_ICS, which rewrites them uniquely\n");}
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF)
+    if(RestartFlag == 0 && ntot[1] > 0) { /* the star draws are keyed on the identity: cells that share one would form the same stars */
+        if(ThisTask == 0) {printf("GALSF_RESOLVEDISM_SAMPLE_IMF needs a different identity for every gas cell\n");}
+        endrun(8890);
+    }
+#endif
+#endif
+    if(ThisTask == 0 && RestartFlag != 0 && (ntot[1] > 0 || ntot[2] > 0)) {printf("WARNING: child numbers of these gas cells can repeat\n");}
+}
+#endif

@@ -43,6 +43,9 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../mesh/neighbor_loop_runner.h"
+#ifdef HYDRO_REGULAR_GRID
+#include "regular_grid_hydro.h"
+#endif
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 #include "../gravity/ags_functions.h"      /* ags_density_isactive_P */
@@ -184,6 +187,24 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     return 1;
 }
 
+/* 1 when the neighbours lie so far to one side of the cell (see STENCIL_ONE_SIDEDNESS_MAX) that its matrix
+ * gradients and faces cannot be trusted; from the kernel sums sum W (which includes the cell's own W(0), removed
+ * here), sum W dx and sum W dx dx^T of the density pass. */
+KOKKOS_INLINE_FUNCTION static int density_stencil_is_one_sided(
+    double h, double sum_w, const SymmetricTensor2<MyDouble> &raw_NV_T, const Vec3<MyDouble> &face_weights)
+{
+    double hinv, hinv3, hinv4, w_self, dw_self;
+    kernel_hinv(h, &hinv, &hinv3, &hinv4);
+    kernel_main(0.0, hinv3, hinv4, &w_self, &dw_self, -1);
+    const double sum_w_neighbors = sum_w - w_self;
+    if (!(sum_w_neighbors > 0)) { return 0; }
+    const double second_moment = sum_w_neighbors * ((double)raw_NV_T[0][0] + (double)raw_NV_T[1][1] + (double)raw_NV_T[2][2]);
+    if (!(second_moment > 0)) { return 0; }
+    double first_moment_sq = 0.0;
+    for (int k = 0; k < 3; ++k) { first_moment_sq += (double)face_weights[k] * (double)face_weights[k]; }
+    return (first_moment_sq > STENCIL_ONE_SIDEDNESS_MAX * STENCIL_ONE_SIDEDNESS_MAX * second_moment) ? 1 : 0;
+}
+
 /* Forward decl — defined in hydro/density_loop.cc. */
 int density_isactive(int i);
 
@@ -223,11 +244,17 @@ struct DensityCallScalars {
     double       max_num_ngb_dev;    /* All.MaxNumNgbDeviation */
     double       min_kernel_radius;  /* All.MinKernelRadius */
     double       max_kernel_radius;  /* All.MaxKernelRadius */
+#ifdef HYDRO_DIFFERENTIABLE
+    double       diff_density_tol;   /* All.DiffDensityTol */
+#endif
 
     /* Sink-specific bisection overrides (only present when sinks compiled). */
 #ifdef SINK_PARTICLES
     double       sink_ngb_factor;            /* All.SinkNgbFactor */
     double       sink_max_accretion_radius;  /* All.SinkMaxAccretionRadius */
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+    double       regular_grid_kernel_radius; /* All.RegularGridKernelRadius */
 #endif
 };
 
@@ -292,7 +319,7 @@ struct DensityAccumData {
     MyDouble                   Gas_fion;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyDouble>             Gas_B;
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
     MyDouble                   Gas_BWeight;
     #endif
   #endif
@@ -722,7 +749,7 @@ struct DensitySpec {
         local.Gas_B[0] += peer.Gas_B[0];
         local.Gas_B[1] += peer.Gas_B[1];
         local.Gas_B[2] += peer.Gas_B[2];
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
         local.Gas_BWeight += peer.Gas_BWeight;
     #endif
   #endif
@@ -777,6 +804,10 @@ struct DensitySpec {
         if (cs.time_now == cs.time_begin) {
             if (cs.max_num_ngb_dev > 0.05) desnumngbdev = 0.05;
         }
+#ifdef HYDRO_DIFFERENTIABLE
+        const double diff_tol = (cs.diff_density_tol > 0.0) ? cs.diff_density_tol : 1.0e-11;
+        if (desnumngbdev > diff_tol * desnumngb) desnumngbdev = diff_tol * desnumngb;
+#endif
         const double desnumngbdev_0 = desnumngbdev;
 
         double NumNgb_eff = (double)accum.Ngb;
@@ -864,7 +895,11 @@ struct DensitySpec {
          * deferred to finalize. ---- */
         if (ptype == 0) {
             if (!scratch.cn_initialized) {
-                const double cn_prev = (double)CellP[i].ConditionNumber;
+                const double stored_cn = (double)CellP[i].ConditionNumber;
+                // The spawn and one-sided-stencil markers select a fallback face and carry no information about
+                // neighbor quality, so they must not widen the neighbor search.
+                const double cn_prev = ((stored_cn == CONDITION_NUMBER_SPAWN_PENDING && CellP[i].recent_refinement_flag == 1) ||
+                                        stored_cn >= CONDITION_NUMBER_ONE_SIDED_STENCIL) ? ConditionNumber : stored_cn;
                 const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
                 if ((iter == 0) && (ConditionNumber > cn_prev) && (cn_prev > 0)) {
                     double ncorr_a = 1.0, cn_a = cn_prev;
@@ -910,10 +945,17 @@ struct DensitySpec {
         }
         desnumngb    = cs.des_num_ngb * ncorr_ngb;
         desnumngbdev = desnumngbdev_0 * ncorr_ngb;
-    #if !defined(EOS_ELASTIC)
+    #if !defined(EOS_ELASTIC) && !defined(HYDRO_DIFFERENTIABLE)
         if (iter > 1) {
             desnumngbdev = DMIN(0.25 * desnumngb,
                                 desnumngbdev * exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * (double)iter));
+        }
+    #elif defined(HYDRO_DIFFERENTIABLE)
+        /* Keep tight 1e-11 tolerance for smooth Newton iterations, but relax smoothly after iter > 40
+         * so extreme shock-filament cells never hit max_iters=150. */
+        if (iter > 40) {
+            desnumngbdev = DMIN(0.05 * desnumngb,
+                                desnumngbdev * exp(0.2 * log(desnumngb / (16.0 * desnumngbdev)) * (double)(iter - 40)));
         }
     #endif
 
@@ -984,6 +1026,18 @@ struct DensitySpec {
          * directly; we compute new_h_search locally and return via
          * IterResult. min/max kernel flags are per-iter scratch (not
          * IterScratch fields). ---- */
+    #if HYDRO_REGULAR_GRID_STATIC
+        if ((ptype == 0) && (cs.regular_grid_kernel_radius > 0.0)) {
+            if (fabs(h - cs.regular_grid_kernel_radius) > 1.0e-12 * cs.regular_grid_kernel_radius) {
+                scratch.iter_count = iter + 1;
+                return IterResult{IterStatus::AdjustRadius, cs.regular_grid_kernel_radius};
+            }
+            scratch.converged = true;
+            scratch.condition_number_current = ConditionNumber;
+            stash_nvt_cache();
+            return IterResult{IterStatus::Converged, h};
+        }
+    #endif
         int redo_particle = 0;
         int particle_set_to_minrkern_flag = 0;
         int particle_set_to_maxrkern_flag = 0;
@@ -1060,7 +1114,13 @@ struct DensitySpec {
              * P[i].TimeBin = -P[i].TimeBin - 1; continue;` which marks the
              * particle done. */
             if (scratch.left > 0 && scratch.right > 0) {
-                if ((double)(scratch.right - scratch.left) < 1.0e-3 * (double)scratch.left) {
+#ifdef HYDRO_DIFFERENTIABLE
+                const double diff_btol = DMAX(1.0e-12, 0.1 * ((cs.diff_density_tol > 0.0) ? cs.diff_density_tol : 1.0e-11));
+                const double bracket_rel_tol = (iter > 50) ? DMAX(1.0e-5, diff_btol) : diff_btol;
+#else
+                const double bracket_rel_tol = 1.0e-3;
+#endif
+                if ((double)(scratch.right - scratch.left) < bracket_rel_tol * (double)scratch.left) {
                     scratch.converged = true;
                     scratch.condition_number_current = ConditionNumber;
                     stash_nvt_cache();
@@ -1086,24 +1146,38 @@ struct DensitySpec {
                 if (scratch.right > 0 && scratch.left > 0) {
                     /* both brackets set: geometric interpolation */
                     double maxjump = 0;
+                    (void)maxjump;
+#ifndef HYDRO_DIFFERENTIABLE
                     if (iter > 1) maxjump = 0.2 * log((double)scratch.right / (double)scratch.left);
+#endif
                     if (NumNgb_eff > 1) {
                         double jumpvar = DrkernNgbFactor_eff * log(desnumngb / NumNgb_eff) / NUMDIMS;
+#ifndef HYDRO_DIFFERENTIABLE
                         if (iter > 1) {
                             if (fabs(jumpvar) < maxjump) {
                                 if (jumpvar < 0) jumpvar = -maxjump; else jumpvar = maxjump;
                             }
                         }
+#endif
                         new_h *= exp(jumpvar);
                     } else {
                         new_h *= 2.0;
                     }
+#ifdef HYDRO_DIFFERENTIABLE
+                    /* Safeguarded Newton: if not converged after 15 iterations, bisect bracket geometrically
+                     * so tight 1e-12 tolerance is guaranteed within ~55 iterations even in strong shocks. */
+                    if (iter > 15) {
+                        new_h = sqrt((double)scratch.left * (double)scratch.right);
+                    }
+#endif
                     if ((new_h < (double)scratch.right) && (new_h > (double)scratch.left)) {
+#ifndef HYDRO_DIFFERENTIABLE
                         if (iter > 1) {
                             const double hfac = exp(maxjump);
                             if (new_h > (double)scratch.right / hfac) new_h = (double)scratch.right / hfac;
                             if (new_h < (double)scratch.left  * hfac) new_h = (double)scratch.left  * hfac;
                         }
+#endif
                     } else {
                         if (new_h > (double)scratch.right) new_h = (double)scratch.right;
                         if (new_h < (double)scratch.left)  new_h = (double)scratch.left;
@@ -1243,7 +1317,7 @@ struct DensitySpec {
         accum.Gas_fion = 0;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
         accum.Gas_B[0] = 0; accum.Gas_B[1] = 0; accum.Gas_B[2] = 0;
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
         accum.Gas_BWeight = 0;
     #endif
   #endif
@@ -1510,12 +1584,18 @@ struct DensitySpec {
                 accum.GasVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
                 accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
-#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
-                if(CellPj->Density > 0) accum.Gas_BWeight += mj_wk / CellPj->Density;
-#endif
+#if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
+                if(CellPj->Density > 0) { /* both sums of the normalised field over the same neighbours */
+                    accum.Gas_BWeight += mj_wk / CellPj->Density;
+                    accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
+                    accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
+                    accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+                }
+#else
                 accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
                 accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
                 accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+#endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
                 for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {

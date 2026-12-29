@@ -265,7 +265,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * Multi-type non-runner callers (twopoint with 0xFF)
                          * pass cached_idx=NULL → build local SIDX → policy
                          * doesn't matter for caching. */
-                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
+                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
+                        bool raw_query_kernel_radius = false);
 
 /* Free the list's three arrays and clear them.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
@@ -385,9 +386,11 @@ struct gpu_hii_cand_t {
 static_assert(sizeof(gpu_hii_cand_t) == 32, "HII candidate transfer layout");
 
 struct gpu_hii_filtered_cands_t {
-    int64_t        *offsets; /* host [num_src + 1] */
-    gpu_hii_cand_t *cands;   /* host [total_cands], in original walk order */
+    int64_t        *offsets;    /* host [num_src + 1] */
+    gpu_hii_cand_t *cands;      /* host [total_cands], exact r2 <= R_for_NL^2 */
+    signed char    *row_status; /* host [num_src]: 1=ready/sorted, 0=needs host sort, -1=density tie fallback */
     int64_t         total_cands;
+    int             borrowed_pool;
 };
 
 /* Returns 1 for a device-filtered list of local, initially eligible gas cells.
@@ -596,15 +599,14 @@ void gx_touched_set_release(void);
    slabs (64 MiB/rank) to protect host pinned-memory budgets. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
-#else
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;
-#endif
-static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
-static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
-static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
-static constexpr int    GX_MODE_D_SLOTS_PER_ROLE            = (int) ((GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES) / GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_COHERENT = (size_t) 32 * 1024 * 1024;
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_DISCRETE = (size_t)  8 * 1024 * 1024;
+static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE      = 2;
+static constexpr int    GX_MODE_D_SLOTS_PER_ROLE              = GX_MODE_D_STAGING_SLABS_PER_ROLE * 4;
+void   gx_mode_d_staging_init_slab_bytes(void);
+size_t gx_mode_d_staging_slab_bytes(void);
+size_t gx_mode_d_staging_bytes(void);
+size_t gx_mode_d_staging_max_message_bytes(void);
 /* 0 when this rank holds the staging (already, or allocated now); 1 when the allocation was
    refused.  The allocation alone decides: the budget is fixed and small, and a per-rank guess at
    node headroom cannot see what the other ranks already hold.  Rank-local: the caller votes on it. */

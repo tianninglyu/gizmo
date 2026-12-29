@@ -482,14 +482,36 @@ void domain_init_timebin_costs(void)
     sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
 
     /* Always include the highest occupied timebin: the work recorded on its steps is as real as the
-       work on the steps of the bin that happens to be active at this decomposition */
+       work on the steps of the bin that happens to be active at this decomposition.
+       Lower timebins (and independently their gas/hydro cost) are balanced only when their
+       cumulative active count is large enough that indivisible DOMAIN_COST_REFINE_MIN_COUNT
+       leaves stay below LIGHT_REPARTITION_LEAF_SHARE_LIMIT / NTask. Otherwise a handful of
+       active particles in a deep bin pins one leaf's normalized share near 1.0, blinding the
+       minimax swap optimizer on all coarser bins and pinning domain_leaf_share_after_full so
+       lightweight repartition can never give way to a full top-tree rebuild. */
+    long long cum_count[TIMEBINS], cum_count_gas[TIMEBINS];
+    long long run_count = 0, run_count_gas = 0;
+    for(int b = 0; b < TIMEBINS; b++)
+    {
+        /* Use scalar running accumulators rather than ((b > 0) ? cum_count[b - 1] : 0):
+           nvc++ 26.9 (-tp neoverse-v2) misses the loop-carried dependence across the
+           ternary and SVE-vectorizes the prefix sum across lanes, reading uninitialized
+           stack memory and diverging across ranks. */
+        run_count        += tot_count[b];
+        run_count_gas    += tot_count_gas[b];
+        cum_count[b]     = run_count;
+        cum_count_gas[b] = run_count_gas;
+    }
+    const long long min_active_to_balance = (long long) ceil(((double) DOMAIN_COST_REFINE_MIN_COUNT / LIGHT_REPARTITION_LEAF_SHARE_LIMIT) * (double) NTask);
+
     ListOfTimeBinsToBeBalanced[0] = All.HighestOccupiedTimeBin;
     NumTimeBinsToBeBalanced = 1;
 
-    /* Add all lower timebins that have particles */
+    /* Add lower occupied timebins that have enough cumulative active particles to balance across ranks */
     for(int i = All.HighestOccupiedTimeBin - 1; i >= 0; i--)
     {
-        if(tot_count[i] > 0 || tot_count_gas[i] > 0)
+        if((tot_count[i] > 0 || tot_count_gas[i] > 0) &&
+           (cum_count[i] >= min_active_to_balance || cum_count_gas[i] >= min_active_to_balance))
         {
             ListOfTimeBinsToBeBalanced[NumTimeBinsToBeBalanced] = i;
             NumTimeBinsToBeBalanced++;
@@ -602,11 +624,18 @@ void domain_init_timebin_costs(void)
     }
 
     /* Normalization: each timebin's total cost normalizes to ~1, so all timebins
-       contribute equally to the composite cost used for tree splitting */
+       contribute equally to the composite cost used for tree splitting. For lower
+       bins (n > 0), only normalize the gravity or hydro component if its own
+       cumulative active count clears min_active_to_balance (e.g. a gas-poor core
+       with thousands of active stars/DM but 2 active gas cells still balances
+       gravity without letting those 2 gas cells pin the hydro minimax share to 1). */
     for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
     {
-        GravCostNormFactors[n] = (GravCostPerListedTimeBin[n] > 0) ? 1.0 / GravCostPerListedTimeBin[n] : 0.0;
-        HydroCostNormFactors[n] = (HydroCostPerListedTimeBin[n] > 0) ? 1.0 / HydroCostPerListedTimeBin[n] : 0.0;
+        const int b = ListOfTimeBinsToBeBalanced[n];
+        const int ok_grav  = (n == 0) || (cum_count[b]     >= min_active_to_balance);
+        const int ok_hydro = (n == 0) || (cum_count_gas[b] >= min_active_to_balance);
+        GravCostNormFactors[n]  = (ok_grav  && GravCostPerListedTimeBin[n]  > 0) ? 1.0 / GravCostPerListedTimeBin[n]  : 0.0;
+        HydroCostNormFactors[n] = (ok_hydro && HydroCostPerListedTimeBin[n] > 0) ? 1.0 / HydroCostPerListedTimeBin[n] : 0.0;
     }
 
     /* Load normalization */
@@ -834,7 +863,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
+        LEDGER_STEP("pre_merge_split");
         merge_and_split_particles();
+        LEDGER_STEP("post_merge_split");
     }
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
@@ -844,10 +875,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     UseAllParticles = UseAllTimeBins;
 
     t_tmp = my_second();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
-#endif
-    for(i = 0; i < NumPart; i++) {if(P[i].Ti_current != All.Ti_Current) {drift_particle(i, All.Ti_Current);}}
+    drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    gizmo_exit_bad_stop_if_requested("domain:drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_drift_loop = timediff(t_tmp, my_second());
     /* The merge/split, the reordering and the drift above are what this row is
@@ -1059,7 +1088,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this decomposition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across decompositions */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
@@ -1160,7 +1189,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
+        LEDGER_STEP("pre_merge_split");
         merge_and_split_particles();
+        LEDGER_STEP("post_merge_split");
     }
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
@@ -1169,10 +1200,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     UseAllParticles = UseAllTimeBins;
 
     double t_tmp2 = my_second();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
-#endif
-    for(i = 0; i < NumPart; i++) {if(P[i].Ti_current != All.Ti_Current) {drift_particle(i, All.Ti_Current);}}
+    drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    gizmo_exit_bad_stop_if_requested("domain:light_drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_light_drift = timediff(t_tmp2, my_second());
 
@@ -1183,7 +1212,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 
     t_tmp2 = my_second();
-    MPI_Barrier(MPI_COMM_WORLD);
+    /* This poll is itself an all-rank reduction, so it synchronizes like the barrier it replaces
+     * and drains any stop raised by drift/box-wrapping before extent checks or key generation. */
+    gizmo_exit_bad_stop_if_requested("domain:light_boxwrap");
     t_light_barrier = timediff(t_tmp2, my_second());
     const double t_light_end = my_second();
     double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end), child0_light);
@@ -1519,7 +1550,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this repartition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across repartitions */
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");

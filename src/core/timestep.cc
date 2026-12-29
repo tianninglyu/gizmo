@@ -22,6 +22,9 @@
 #include "../solids/grain_helper_functions.h"
 #endif
 #endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#endif
 
 /*! \file timestep.c
  *  routines for assigning new timesteps
@@ -531,7 +534,11 @@ void find_timesteps(void)
      * after its full active-particle timestep loop has drained. No MPI
      * inside get_timestep() — ranks complete that loop at different
      * cumulative counts so any per-particle collective would deadlock. */
+#ifdef KETJU_REGULARIZATION
+    ketju_find_regions(); /* does this collective, with a flag of its own in it */
+#else
     gizmo_collect_controlled_stop();
+#endif
 
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
 }
@@ -875,9 +882,12 @@ void process_wake_ups(void)
 		integertime t_2 = P[idx_p].Ti_current;
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
 		const integertime old_midpoint = P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2;
 		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
+#elif (HYDRO_FIX_MESH_MOTION >= 5)
+		const integertime old_midpoint = P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2;
+		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
 #endif
 
 		TimeBinCount[binold]--;
@@ -922,6 +932,12 @@ void process_wake_ups(void)
 		   half-kick but not this completion of the old step. A particle in the cases excluded above
 		   gets no kick.) */
 		if(new_step_starts_now) {do_the_kick(idx_p, old_midpoint, All.Ti_Current, P[idx_p].Ti_current, 1);}
+#elif (HYDRO_FIX_MESH_MOTION >= 5)
+		/* Under HYDRO_MESHLESS_FINITE_VOLUME, do_first_halfstep_kick scans TimeBinActive rather than
+		   ActiveParticleList, so the woken cell will receive its new step's opening half-kick there;
+		   here we only carry Vel and ParticleVel from the old step's midpoint to now so that opening
+		   kick starts from the current time rather than piling onto the old step's half-kick. */
+		if(new_step_starts_now) {do_the_kick(idx_p, old_midpoint, All.Ti_Current, P[idx_p].Ti_current, 1);}
 #endif
 		if(tend < tstart) {set_predicted_quantities_for_extra_physics(idx_p);}
 		/* The old step ends at the current system time, so the interval the applied kick already covered is
@@ -938,10 +954,18 @@ void process_wake_ups(void)
 #ifdef TURB_DRIVING
 		turb_accel_refresh_for_new_step(idx_p, ti_previous_step_start);
 #endif
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
 		if(new_step_starts_now) {do_the_kick(idx_p, P[idx_p].Ti_begstep, P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2, P[idx_p].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
 		if(new_step_starts_now && P[idx_p].wakeup > 0) {
 		    P[idx_p].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
+		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
+		}
+#elif !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5) /* MFM with swept volume, or MFV with mesh steering */
+		/* Under HYDRO_MESHLESS_FINITE_VOLUME or HYDRO_EXPLICIT_SWEPT_VOLUME, do_first_halfstep_kick
+		   scans TimeBinActive || Type==0 rather than ActiveParticleList, so the woken particle will
+		   receive its new step's opening half-kick there; do not apply it a second time here. */
+		if(new_step_starts_now && P[idx_p].wakeup > 0) {
+		    P[idx_p].wakeup = 0;
 		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		}
 #endif

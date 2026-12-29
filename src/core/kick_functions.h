@@ -39,6 +39,9 @@
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../hydro/regular_grid_hydro.h"
+#endif
 
 
 KOKKOS_INLINE_FUNCTION
@@ -223,10 +226,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const int *timebin_active,
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
-                      bool regular_closing_kick = false)
+                      bool regular_closing_kick = false,
+                      unsigned long long *swept_volume_limiter_counts_ptr = NULL)
 {
     (void)tcurrent;
     (void)regular_closing_kick;
+    (void)swept_volume_limiter_counts_ptr;
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if(CBE_INTEGRATOR_RAD_DOES_TYPE(pp[i].Type)) {
@@ -272,7 +277,91 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = pp[i].Mass;
 
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    if(pp[i].Type == 0)
+    {
+#ifdef BOX_BND_PARTICLES
+        if(pp[i].ID == 0)
+        {
+            /* Frozen boundary cells never apply or accumulate conserved increments. */
+            cell[i].dMass = 0;
+            cell[i].dHydroMomentum = {};
+            cell[i].dHydroEnergy = 0;
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {cell[i].dMetalMass[k_z] = 0;}
+#endif
+        }
+        else
+#endif
+        /* In closing kick (mode != 0), commit accumulated pairwise-antisymmetric
+         * conserved (dMass, dHydroMomentum, dHydroEnergy) updates only when this
+         * cell finishes its own timestep (timebin_active). Inactive coarser-bin
+         * neighbors retain their pending face increments until their own closing
+         * kick so they never suffer unbalanced one-sided flux jumps mid-step. */
+        if(mode != 0 && regular_closing_kick && timebin_active[pp[i].TimeBin])
+        {
+            volatile int has_cons_flux = (cell[i].dMass != 0)
+                                    || (cell[i].dHydroMomentum[0] != 0)
+                                    || (cell[i].dHydroMomentum[1] != 0)
+                                    || (cell[i].dHydroMomentum[2] != 0)
+                                    || (cell[i].dHydroEnergy != 0);
+#ifdef METALS
+            for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {if(cell[i].dMetalMass[k_z] != 0) {has_cons_flux = 1;}}
+#endif
+            if(has_cons_flux)
+            {
+                double m_upd = cell[i].MassTrue, u_upd = cell[i].InternalEnergy, rho_upd = cell[i].Density;
+                Vec3<double> v_upd{(double)pp[i].Vel[0], (double)pp[i].Vel[1], (double)pp[i].Vel[2]};
+                const Vec3<double> dmom_in{(double)cell[i].dHydroMomentum[0],
+                                           (double)cell[i].dHydroMomentum[1],
+                                           (double)cell[i].dHydroMomentum[2]};
+                const bool mass_ok = gizmo_regular_grid::apply_conserved_cell_update(
+                    (double)cell[i].MassTrue,
+                    v_upd,
+                    (double)cell[i].InternalEnergy,
+                    (double)cell[i].dMass,
+                    dmom_in,
+                    (double)cell[i].dHydroEnergy,
+                    All.RegularGridCellVol,
+                    All.cf_atime,
+                    All.MinEgySpec,
+                    m_upd, v_upd, u_upd, rho_upd);
+                if(!mass_ok)
+                {   /* device: endrun records the code and the host turns it into a controlled stop */
+                    PRINT_WARNING("HYDRO_REGULAR_GRID: non-positive or non-finite cell mass in conserved update "
+                                  "(i=%d, MassTrue=%g, dMass=%g, dt_bin=%d); stopping instead of inventing mass.\n",
+                                  i, (double)cell[i].MassTrue, (double)cell[i].dMass, (int)pp[i].TimeBin);
+                    endrun(91801);
+                }
+
+                cell[i].dMass = 0;
+                cell[i].dHydroMomentum = {};
+                cell[i].dHydroEnergy = 0;
+#ifdef METALS
+                /* metal mass of the cell plus what crossed its faces, over the new mass: exactly conservative, and a uniform
+                   metallicity stays uniform to round-off (the metal and mass increments carry the same weights) */
+                for(int k_z = 0; k_z < NUM_METAL_SPECIES; k_z++) {
+                    double z_upd = ((double)pp[i].Metallicity[k_z] * (double)cell[i].MassTrue + (double)cell[i].dMetalMass[k_z]) / m_upd;
+                    if(!(z_upd >= 0)) {z_upd = 0;} /* round-off below zero (an outflow-limited cell); never expected otherwise */
+                    pp[i].Metallicity[k_z] = (MyFloat)z_upd;
+                    cell[i].dMetalMass[k_z] = 0;
+                }
+#endif
+
+                cell[i].MassTrue = m_upd;
+                pp[i].Mass       = m_upd;
+                cell[i].Mass     = m_upd;
+                if(rho_upd > 0.0) { cell[i].Density = rho_upd; }
+                pp[i].Vel              = v_upd;
+                cell[i].VelPred        = v_upd;
+                cell[i].InternalEnergy = u_upd;
+                cell[i].enforce_temperature_floor();
+                cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+                mass_old = mass_pred = mass_new = m_upd;
+            }
+        }
+    }
+#elif defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(pp[i].Type == 0)
     {
         if(cell[i].dMass != 0)
@@ -280,10 +369,13 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             double dMass = 0;
             if(mode != 0)
             {
-                dMass = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtMass;
-                if(dMass * cell[i].dMass < 0) {dMass = 0;}
-                if((fabs(dMass) > fabs(cell[i].dMass))) {dMass = cell[i].dMass;}
-                cell[i].dMass -= dMass;
+                if(regular_closing_kick)
+                {
+                    dMass = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtMass;
+                    if(dMass * cell[i].dMass < 0) {dMass = 0;}
+                    if((fabs(dMass) > fabs(cell[i].dMass))) {dMass = cell[i].dMass;}
+                    cell[i].dMass -= dMass;
+                }
             } else {dMass = cell[i].dMass;}
             if(dMass < -0.99 * cell[i].MassTrue) {dMass = -0.99 * cell[i].MassTrue;}
 
@@ -292,6 +384,36 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             if(mass_old > 0 && mass_new > 0 && cell[i].Density_ExplicitInt > 0) {cell[i].Density_ExplicitInt *= mass_new / mass_old;}
 #endif
             if(mode == 0) {cell[i].dMass = 0;}
+        }
+    }
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    if(pp[i].Type == 0 && cell[i].dVolume != 0 && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+    {
+        double dv_kick = 0;
+        if(mode != 0)
+        {
+            if(regular_closing_kick)
+            {
+                dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
+                if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
+                if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
+                cell[i].dVolume -= dv_kick;
+            }
+        } else {
+            dv_kick = cell[i].dVolume;
+            cell[i].dVolume = 0;
+        }
+        const double v_old = cell[i].Volume_ExplicitInt;
+        double v_kicked = v_old + dv_kick;
+        if(v_kicked <= 0.1 * v_old) {
+            v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old)); /* limits this cell only, not its partners: changes the total volume */
+            swept_volume_limiter_count(swept_volume_limiter_counts_ptr, SWEPT_VOLUME_LIMITER_KICK_DECREMENT);
+        }
+        cell[i].Volume_ExplicitInt = v_kicked;
+        if(!timebin_active[pp[i].TimeBin]) {
+            cell[i].Volume_Pred = v_kicked;
+            if(pp[i].Mass > 0 && v_kicked > 0) {cell[i].Density = pp[i].Mass / v_kicked;}
         }
     }
 #endif
@@ -383,7 +505,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             bool can_pay_cr_shock = can_close_cr_shock && cell[i].CRShock.available(All.Ti_Current) > 0.;
 #endif
 
-#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+#if defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) && !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             double e_thermal, e_kinetic, e_potential;
             e_potential = grav_acc.norm_sq();
             e_potential = pp[i].Mass * sqrt(e_potential) * (pp[i].Get_Particle_Size() * All.cf_atime);
@@ -552,6 +674,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         }
 #endif
         pp[i].Vel += dp * (1.0 / mass_new);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        /* A mesh-generating point that follows the flow drifts with the mid-step velocity (particle_drift_velocity
+           reads ParticleVel for MFV gas cells, as it reads Vel for MFM). The regular closing kick is omitted because
+           density() has just refreshed ParticleVel from VelPred at the end of the step. */
+        if((pp[i].Type == 0) && !regular_closing_kick) {cell[i].ParticleVel += dp * (1.0 / mass_new);}
+#endif
 
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
         double dilation = timestep_dilation_factor(i, pp);
@@ -574,6 +702,22 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
 #endif
 
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        if((pp[i].Type == 0) && (mode == 1) && regular_closing_kick)
+        {
+            /* density() (+ gradients() in mode 6) just populated ParticleVel = VelPred + dv_mesh_smooth, the kernel-smoothing
+               / regularization offset of modes 5-6. Anchoring to the post-closing-kick pp[i].Vel before VelPred is overwritten
+               includes the closing half-kick on ParticleVel and keeps the mesh velocity at the PM midpoint across sub-steps of
+               a longer PM step (and closed across PM_Ti_endstep right after apply_long_range_kick(..., mode=1)). Before the
+               boundary conditions, which reflect ParticleVel together with Vel. Fully Lagrangian motion (mode 7) has no offset. */
+#if (HYDRO_FIX_MESH_MOTION == 7)
+            cell[i].ParticleVel = pp[i].Vel;
+#else
+            cell[i].ParticleVel = pp[i].Vel + (cell[i].ParticleVel - cell[i].VelPred);
+#endif
+        }
+#endif
+
         apply_special_boundary_conditions_P(i, mass_new, 1, All.Ti_Current, pp, cell);
         if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
@@ -586,14 +730,39 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE || defined(HYDRO_PSEUDOSPECTRAL)
+            if(mode == 0)
+            {
+                /* Keep VelPred in sync with post-opening-gravity-kick Vel for
+                 * Strang-split gravity + MUSCL-Hancock hydro (or the spectral RK step). */
+                cell[i].VelPred = pp[i].Vel;
+            }
+#endif
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;
+#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
+                /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,
+                   whereas VelPred is the instantaneous velocity at All.Ti_Current (which drift_particle_impl
+                   advances by GravPM * dt_pm from now). Shifting VelPred from the PM midpoint to Ti_Current
+                   keeps VelPred consistent across unequal hydro timebins when mode 5/6 averages neighbor VelPred. */
+                if((All.Ti_Current > All.PM_Ti_begstep) && (All.Ti_Current < All.PM_Ti_endstep)) {
+                    const integertime pm_mid = All.PM_Ti_begstep + (All.PM_Ti_endstep - All.PM_Ti_begstep) / 2;
+                    const double dt_mid_to_now = get_gravkick_factor_impl(pm_mid, All.Ti_Current, timestep_dilation_factor(-1, pp), tables);
+                    cell[i].VelPred += pp[i].GravPM * dt_mid_to_now;
+                }
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 pp[i].Mass = cell[i].MassTrue; cell[i].Mass = pp[i].Mass;
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
                 cell[i].Density = cell[i].Density_ExplicitInt;
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+                if(cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt)) {
+                    cell[i].Volume_Pred = cell[i].Volume_ExplicitInt;
+                    cell[i].Density = pp[i].Mass / cell[i].Volume_ExplicitInt;
+                }
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
                 if(cr_shock_work > 0. && cr_shock_thermal_donor(pp[i], cell[i])) {

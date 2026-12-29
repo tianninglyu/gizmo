@@ -9,10 +9,10 @@
  * proper function template. Replaces the #include-fragment
  * hydro/compute_finitevol_faces.h.
  *
- * Templated on the caller's local struct and kernel struct types so the five
- * call sites (hydro_core_meshless.h, gradients.cc, gradient_functions.h,
- * mg_gradient_correction.cc, transport_flux_evaluate.h) can pass their own
- * types without wrappers. LocalT must have NV_T; KERNEL_CRK_FACES paths
+ * Templated on the caller's local struct and kernel struct types so its callers (the hydro pair in
+ * hydro_core_meshless_functions.h, the constrained-gradient faces in gradient_functions.h, the first transport
+ * sub-step faces in density_gpu.cc and the divergence-cleaning faces in mg_gradient_correction.cc) can pass their
+ * own types without wrappers. LocalT must have NV_T; KERNEL_CRK_FACES paths
  * additionally require Tensor_CRK_Face_Corrections on both LocalT and gas_cell_data
  * (same pre-existing constraint as the old fragment).
  *
@@ -32,6 +32,25 @@
 
 #ifndef COMPUTE_FINITEVOL_FACES_FUNCTIONS_H
 #define COMPUTE_FINITEVOL_FACES_FUNCTIONS_H
+
+#ifdef HYDRO_REGULAR_GRID
+#include "regular_grid_hydro.h"
+#endif
+
+/* area-weighted face-volume factor: weights V_i, V_j by A_k = L_k^(D-1) so |A_ij| ~ wt / L_max -> O(L_min^(D-1)) */
+KOKKOS_INLINE_FUNCTION
+double face_area_weighted_volume(double V_i, double V_j, double L_i, double L_j)
+{
+#if (NUMDIMS == 3)
+    double A_i = L_i * L_i, A_j = L_j * L_j;
+#elif (NUMDIMS == 2)
+    double A_i = L_i, A_j = L_j;
+#else
+    (void)L_i; (void)L_j;
+    double A_i = 1.0, A_j = 1.0;
+#endif
+    return (V_i * A_j + V_j * A_i) / (A_i + A_j);
+}
 
 /* the kernel-gradient (RSPH) face of a pair: a scalar along dp */
 template <typename KernelT>
@@ -64,19 +83,45 @@ void compute_finitevol_faces(
     Vj_inv_corr = 1.0;
 
 #ifdef HYDRO_REGULAR_GRID
-    Face_Area_Norm = calculate_face_area_for_cartesian_mesh(kernel.dp, rinv, Particle_Size_i, Face_Area_Vec);
+    (void)local;
+    (void)CPj;
+    (void)rinv;
+    (void)r2;
+    (void)V_i;
+    (void)V_j;
+    (void)cnumcrit2;
+    Face_Area_Norm = gizmo_regular_grid::regular_grid_face_area(
+        kernel.dp, All.RegularGridDx, NUMDIMS, All.cf_atime,
+        Particle_Size_i, Particle_Size_j, (HYDRO_FIX_MESH_MOTION == 0), Face_Area_Vec);
 #endif
 
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && !defined(HYDRO_REGULAR_GRID)
-    double wt_i = V_i, wt_j = V_j;
-    /* centered face weight when V_i/V_j differ strongly — see Lanson & Vila */
-    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
-        wt_i = wt_j = V_i*V_j*(kernel.wk_i + kernel.wk_j) / (V_i*kernel.wk_i + V_j*kernel.wk_j);
+    double wt_i = V_i, wt_j = V_j; /* the Lanson & Vila weights, which assume h varies little between the two cells */
+    /* do not use a kernel-weighted wt = V_i V_j (W_i+W_j)/(V_i W_i+V_j W_j) from moderate volume ratios: for a pair inside only one kernel
+       (W_small = 0) it collapses to wt = V_small and shrinks the face by V_small/V_big */
+#if (SLOPE_LIMITER_TOLERANCE != 2) && !(HYDRO_FIX_MESH_MOTION >= 5)
+    /* fixed or prescribed mesh motion: limit the face-area disparity unless using the most aggressive reconstruction */
+#if defined(COOLING) || (SLOPE_LIMITER_TOLERANCE == 0)
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {wt_i = wt_j = 2.*V_i*V_j / (V_i + V_j);}
+#else
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {wt_i = wt_j = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);}
+#endif
+#else
+    /* nonlinear area-weighted disparity limiter for extreme cell-size contrasts (|ln(V_i/V_j)|/D > 1.25, i.e. L_max/L_min > ~3.49):
+       Lanson-Vila weights assume |grad h| << 1; for h_i >> h_j, linear-length weighting (V_i L_j + V_j L_i)/(L_i + L_j) still scales
+       as L_i^(D-1) L_j so |A_ij| ~ wt/L_i ~ O(h_i h_j) >> O(h_j^2) in 3D. Weighting by A_k = L_k^(D-1) gives wt -> L_i L_j^(D-1),
+       bounding |A_ij| to O(h_j^(D-1)) (= O(h_j^2) in 3D, identical to linear-length in 2D, exact in 1D) without collapsing to
+       O(h_j^3/h_i) -> 0 as the old kernel-weighted form did. Limiting only the larger side keeps the smaller cell's weight at V_small,
+       preserves exact antisymmetry (A_ji = -A_ij), and avoids any discontinuity at kernel.wk == 0 for mutual-kernel extreme contrasts. */
+    if(log(DMAX(V_i, V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
+        double w_area = face_area_weighted_volume(V_i, V_j, Particle_Size_i, Particle_Size_j);
+        if(V_i > V_j) { wt_i = w_area; } else { wt_j = w_area; }
     }
+#endif
 #ifdef GENERAL_RELATIVITY
     /* GR: face-area weights as in the C/C++ GR code: centered weights only for very large volume contrasts between elements not
-       mutually inside each other's kernels (kernel.wk_j = 0 where r >= h_j) */
-    if(((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 5.5) && ((kernel.r > local.KernelRadius) || (kernel.wk_j == 0))) {
+       mutually inside each other's kernels (kernel.wk = 0 outside a kernel) */
+    if(((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 5.5) && ((kernel.wk_i == 0) || (kernel.wk_j == 0))) {
         wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);
     } else { wt_i = V_i; wt_j = V_j; }
 #endif

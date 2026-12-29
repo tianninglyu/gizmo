@@ -64,13 +64,13 @@
  * coherent GPUs with device_reads_in_place()==1). Excludes only genuinely
  * host-only optional modules so every excluded config runs the untouched
  * host path with zero overhead. */
-#if !defined(KERNEL_CRK_FACES) && !defined(TURB_DIFF_DYNAMIC) \
- && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)) \
+#if !defined(KERNEL_CRK_FACES) \
+ && !(defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && (defined(CHIMES) || defined(COOL_GRACKLE))) \
  && !defined(HYDRO_SPH) && !defined(MHD_BATTERY_MECHANISMS) \
  && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
  && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) \
  && !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(NUCLEAR_NETWORK_NEUTRINOS) \
- && !defined(RT_FREEFREE) && !defined(GALSF_FB_FIRE_RT_LONGRANGE) \
+ && !defined(RT_FREEFREE) && !(defined(RADTRANSFER) && defined(GALSF_FB_FIRE_RT_LONGRANGE)) \
  && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) \
  && !defined(SPH_TP12_ARTIFICIAL_RESISTIVITY) \
  && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
@@ -126,6 +126,21 @@ struct temporary_data_topass
 #ifdef TURB_DIFF_DYNAMIC
     Vec3<MyDouble> GradVelocity_bar[3];
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+    unsigned int rg_mask;
+    MyDouble rg_drho[3][4];
+    MyDouble rg_dP[3][4];
+    MyDouble rg_dv[3][3][4];
+#ifdef DOGRAD_INTERNAL_ENERGY
+    MyDouble rg_du[3][4];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    MyDouble rg_dcs[3][4];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+    MyDouble rg_dB[3][3][4];
+#endif
+#endif
 };
 
 /* ============================================================================
@@ -173,6 +188,10 @@ struct GradientsNeighborData
     int                   j;
     struct particle_data *P;
     struct gas_cell_data *CellP;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int *touched_list, *touched_count; /* as in GradientsDeviceContext */
+    int touched_cap, n_gas_local;
+#endif
 };
 
 /* Aux carries the legacy `GasGradDataPasser` base pointer + the current
@@ -201,6 +220,10 @@ struct GradientsAux
 struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 {
     int grad_iter;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int *touched_list, *touched_count; /* the local cells whose pair count left zero in this pass (gradients_loop.cc) */
+    int touched_cap, n_gas_local;
+#endif
 };
 
 /* ============================================================================
@@ -209,10 +232,17 @@ struct GradientsDeviceContext : NeighborLoopDeviceContextBase
 struct GradientsSpec
 {
     static constexpr const char *loop_name = "gradients";
-    static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only */
+    static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes its own P[i]/CellP[i] fields, passer[i] and its own accumulator only (and, with the metal pair count, appends i to the touched list, atomically) */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* one j-side write: CellP[j].MetalExchangeNumPairs (integer atomic_fetch_add; the first one also appends j to the touched list, whose order has no effect) */
+#else
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (delegates to gradient_accumulate_neighbor: out-> + local kernel scratch); no j-write, no atomics -> threaded eval bit-identical */
+#endif
     static constexpr int  modeb_omp_work_per_active      = 4;    /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
     static constexpr bool mode_b_sym_step_cache_producer = true; /* publishes same-step Mode-B symmetric neighbor/export lists for GradientsIterSpec / HydroForceSpec */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    static constexpr bool mode_b_sym_step_cache_topology_invariant = true; /* the one j-side write (pair count) moves no position or kernel radius */
+#endif
 
     /* Symmetric gas-gas topology (matches gizmo_sym_neighbor_list + the
      * legacy gradient_evaluate_gpu CSR consumer). */
@@ -221,19 +251,30 @@ struct GradientsSpec
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
     /* Pure i-side accumulate (writes via apply_active_writeback into host
-     * CellP[i].Gradients / GasGradDataPasser[i]). No ghost-writeback. */
+     * CellP[i].Gradients / GasGradDataPasser[i]). Ghost-writeback: see below. */
     static constexpr WritePattern   write_pattern              = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* the pair count of the metal exchange is written to the neighbour: Mode A returns the ghosts' counts to their
+     * home ranks (bundle in gradients_loop.cc); the hydro force loop's ghost refresh then carries the totals back */
+    static constexpr bool           uses_ghost_writeback       = true;
+    static constexpr bool           uses_ghost_write_detector  = true;
+    static void ghost_writeback_begin     (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+    static void ghost_writeback_end       (const struct neighbor_loop_args&, const struct NeighborLoopPlan&);
+#else
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
-    static constexpr bool           mode_a_hbm_ro_mirror       = true;
+    static constexpr bool           mode_a_hbm_ro_mirror       = true; /* not with the pair count: the kernel then writes neighbours */
+#endif
 
+#ifndef METALS_EXACT_PAIRWISE_EXCHANGE /* with the pair count the kernel writes neighbours, which the audit below does not cover */
     /* run_mode_a may chunk this Spec's per-active staging unconditionally.
      * Audited safe under MHD_CONSTRAINED_GRADIENT as well: apply_active_writeback
      * writes passer[i].BGrad (never CellP[i].Gradients.B) and passer[i].PhiGrad
      * (never CellP[i].Gradients.Phi under MIDPOINT), while gradient_accumulate_neighbor
      * reads only primitives plus CellP[j].Gradients.{B,Phi}. */
     static constexpr bool           mode_a_chunked_active_staging = true;
+#endif
 
     /* Broad active predicate matching legacy GPU walker's row source
      * `gizmo_sym_active_indices` (Type==0 && Mass>0). The narrow filter
@@ -440,6 +481,9 @@ struct GradientsSpec
                                        const ActiveData& /*active*/)
     {
         NeighborData nb{j, ctx.P, ctx.CellP};
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        nb.touched_list = ctx.touched_list; nb.touched_count = ctx.touched_count; nb.touched_cap = ctx.touched_cap; nb.n_gas_local = ctx.n_gas_local;
+#endif
         return nb;
     }
 
@@ -457,6 +501,9 @@ struct GradientsSpec
 #if defined(HYDRO_MULTIFLUID)
         if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
 #endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        const int n_pairs_before = accum.MetalExchangeNumPairs;
+#endif
         struct kernel_GasGrad kernel;
         kernel.h_i = active.local.KernelRadius;
         gradient_accumulate_neighbor(
@@ -465,6 +512,14 @@ struct GradientsSpec
             active.sph_gradients_flag_i, active.V_i,
             active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
             neighbor.P, neighbor.CellP);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        /* both cells of the pair: an upper bound on the metal exchange evaluations touching each. The first count of a local cell records it. */
+        if(accum.MetalExchangeNumPairs != n_pairs_before && Kokkos::atomic_fetch_add(&neighbor.CellP[neighbor.j].MetalExchangeNumPairs, 1) == 0
+           && neighbor.j < neighbor.n_gas_local && neighbor.touched_count) {
+            const int slot = Kokkos::atomic_fetch_add(neighbor.touched_count, 1);
+            if(slot < neighbor.touched_cap) {neighbor.touched_list[slot] = neighbor.j;}
+        }
+#endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         const int j = neighbor.j;
         if(kernel.r > 0 && kernel.r < kernel.h_i && kernel.wk_i != 0
@@ -658,6 +713,9 @@ struct GradientsSpec
 #endif
 
         MERGE_MAX(MaxDistance);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        MERGE_ADD(MetalExchangeNumPairs);
+#endif
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         for(int ka = 0; ka < 3; ka++)
@@ -714,6 +772,30 @@ struct GradientsSpec
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
         MERGE_ADD(AGS_zeta);
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if(src.rg_mask != 0u) {
+            for(int d = 0; d < 3; d++) {
+                for(int s = 0; s < 4; s++) {
+                    const unsigned int bit = (1u << (4 * d + s));
+                    if((src.rg_mask & bit) != 0u) {
+                        dst.rg_mask |= bit;
+                        dst.rg_drho[d][s] = src.rg_drho[d][s];
+                        dst.rg_dP[d][s]   = src.rg_dP[d][s];
+                        for(int k2 = 0; k2 < 3; k2++) { dst.rg_dv[k2][d][s] = src.rg_dv[k2][d][s]; }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                        dst.rg_du[d][s]  = src.rg_du[d][s];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                        dst.rg_dcs[d][s] = src.rg_dcs[d][s];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+                        for(int k2 = 0; k2 < 3; k2++) { dst.rg_dB[k2][d][s] = src.rg_dB[k2][d][s]; }
+#endif
+                    }
+                }
+            }
+        }
 #endif
 
 #undef MERGE_ADD

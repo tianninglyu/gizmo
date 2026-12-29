@@ -43,11 +43,19 @@ void add_turb_accel(void);
 void turb_accel_refresh_for_new_step(int i, integertime ti_previous_step_start);
 void log_turb_temp(void);
 uint64_t particle_event_rng_key(int i);
+uint64_t single_star_draw_rng_key(int i);
+int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned);
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+void single_star_attach_to_new_star(int i_star, int i, double M_drawn);
+double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_gas_collection);
+#endif
+double single_star_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double particle_random_number(int i, uint64_t site_salt, uint64_t event, uint64_t draw_index);
 double mpi_report_comittable_memory(long long BaseMem, int verbose);
 int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_kb);
 long long gizmo_cgroup_headroom_bytes(void);
 int gizmo_node_headroom_admits(long long bytes_this_rank);
+int gizmo_node_headroom_admits_frac(long long bytes_this_rank, double max_fraction);
 int gizmo_device_has_room(size_t bytes, double fraction);
 int gizmo_tree_speculative_grow_fits(size_t host_bytes, size_t dev_bytes);
 void gizmo_kept_list_grow(long long delta_bytes);
@@ -70,6 +78,18 @@ void update_tag_anchor_refinement_center(void);
 #endif
 int merge_particles_ij(int i, int j, double target_share = -1);
 int split_particle_i(int i, int n_particles_split, double r_near);
+#ifdef GALSF /* star-forming builds: child numbers unique within an ID however many children, checked at start-up */
+void assign_child_identity(int i, int j);
+void report_child_identity_top_bit(void);
+void check_child_identities(void);
+#else /* other builds keep trunk's child numbers and have no start-up check */
+inline void check_child_identities(void) {}
+#endif
+#ifdef KEEP_CHILD_IDS_IN_ICS
+#define KEEP_CHILD_IDS_FROM_FILE 1 /* a fresh start reads child numbers and generations from the file */
+#else
+#define KEEP_CHILD_IDS_FROM_FILE 0
+#endif
 void do_first_halfstep_kick(void);
 void do_second_halfstep_kick(void);
 /* routine to invert square matrices of side Ndims x Ndims, used in a number of places in code for e.g. gradients, etc.
@@ -429,6 +449,29 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #define STATE_COPY_COMMITTED 1
 #define STATE_COPY_PREDICTED 2
 void refresh_eos_and_project(int i, int state_copies);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+/* How often the two swept-volume safety limiters that change the total volume act: the kick's
+   floor on a large decrement (applied to one cell, not to its partner) and the density finalise
+   clamp of a committed volume to [lo, hi] times the kernel volume. Counted on host and device into
+   host- and device-accessible memory (null if it could not be had: then nothing is counted), and
+   reported, summed over ranks, with every snapshot (hydro/hydro_toplevel.cc). */
+#define SWEPT_VOLUME_LIMITER_KICK_DECREMENT 0
+#define SWEPT_VOLUME_LIMITER_CLAMP_LOW      1
+#define SWEPT_VOLUME_LIMITER_CLAMP_HIGH     2
+#define SWEPT_VOLUME_LIMITER_N              3
+unsigned long long *swept_volume_limiter_counts(void);
+void swept_volume_limiter_report(void);
+void swept_volume_limiter_free(void);
+GIZMO_GPU_FUNCTION static inline void swept_volume_limiter_count(unsigned long long *counts, int which)
+{
+    if(!counts) {return;}
+#if defined(KOKKOS_VERSION)
+    Kokkos::atomic_add(&counts[which], 1ULL);
+#else
+    __atomic_fetch_add(&counts[which], 1ULL, __ATOMIC_RELAXED);
+#endif
+}
+#endif
 #ifdef HYDRO_GENERATE_TARGET_MESH
 /* Declared under the same flag the definitions in eos/eos_functions.h carry: they
    used to be defined unconditionally in eos.cc, so an unguarded declaration would
@@ -683,6 +726,17 @@ private:
     std::vector<long> block_start;
 };
 void gizmo_size_memory_arena(void);   /* sets All.WorkingMemoryPoolSize from what will draw on the pool, unless the parameter file asked for a size; call once, before mymalloc_init */
+#ifdef HYDRO_DIFFERENTIABLE
+void gizmo_diff_init_and_capture_ic(void);
+void gizmo_diff_after_initial_forces(void);
+void gizmo_diff_before_forward_step(int step_idx);
+void gizmo_diff_after_forward_step(int step_idx);
+void gizmo_diff_before_hydro_final_hook(void);
+void gizmo_diff_corridor_adjoint_hook(void);
+void gizmo_diff_run_adjoint_sweep(void (*run_one_step_fn)(void));
+void gizmo_diff_finalize(void);
+int  gizmo_diff_is_replaying(void);
+#endif
 #ifdef PMGRID
 /* Arena bytes the long-range mesh will want, for startup sizing, split into what it holds for the
    whole run and what one force computation needs on top of that. */
@@ -775,8 +829,11 @@ extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, 
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
 extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void);
 extern "C" int gizmo_particle_storage_device_reads_in_place(void);   /* 1 if device kernels can work on scattered particle records in place (coherent memory or device-preferred storage) */
-extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is CUDA coherent system memory (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) on a GPU build */
-extern "C" int gizmo_particle_storage_is_device_resident(void);      /* 1 when particle storage is confirmed device-HBM resident (Frontier HBM, GB200 HBM3e, discrete GPU), 0 on system memory or CPU builds */
+extern "C" int gizmo_particle_storage_is_host_resident(void);        /* 1 when particle storage is host-resident on a coherent CUDA GPU build (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1 or host-preferred managed placement) */
+extern "C" int gizmo_particle_storage_is_device_resident(void);      /* 1 when particle storage is confirmed device-HBM resident (Frontier HBM, GB200 HBM3e, discrete GPU), 0 on host-resident or CPU builds */
+extern "C" void gizmo_particle_storage_note_consumer_time(int on_device, double seconds); /* record host (0) vs device (1) wall time of major P[]/CellP[] consumers for adaptive coherent placement */
+extern "C" void gizmo_particle_storage_adaptive_step(long long step_num);                 /* collective step-boundary evaluation/migration of coherent particle storage placement */
+extern "C" void gpu_gravtree_reset_solo_comm_cache(void);                                 /* clear cached solo-GPU communicator eligibility after a runtime placement switch */
 extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
 extern "C" void gpu_particles_arena_prefetch_to_device(void);
 /* Tree-array byte breakdown at the current allocation (forcetree.cc provider; zeros when
@@ -845,6 +902,9 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+int gizmo_gpu_do_box_wrapping(void);
+int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand);
+int gizmo_gpu_merge_split_max_star_softening(double *out_max_eps);
 void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
@@ -858,12 +918,17 @@ extern "C" int  gradients_dev_pool_trim_if_idle(void);
 extern "C" void gravity_last_ninter_invalidate(void);
 extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
+extern "C" int  star_direct_gravity_gpu_trim_if_idle(void);
+extern "C" int  gpu_domain_trim_if_idle(void);
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
+extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
 extern "C" int ghost_device_staging_trim_if_idle(void);
 extern "C" int gx_device_receiver_trim_if_idle(void);
+extern "C" int gx_qbuild_pool_trim_if_idle(void);
+extern "C" void gx_qbuild_pool_release(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
@@ -892,8 +957,8 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
 int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
 int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out);
-int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
-int gpu_pm_kick_run(int n_part, double dt_gravkick);
+int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDType wind_template_id, int *best_j_out);
+int gpu_pm_kick_run(int n_part, double dt_gravkick, int mode);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
 
@@ -924,17 +989,15 @@ GIZMO_GPU_FUNCTION double return_CRbin_M1speed(int k_CRegy);
 GIZMO_GPU_FUNCTION double cosmicrayfluid_rsol_corrfac(int k);
 GIZMO_GPU_FUNCTION double Get_Gas_CosmicRayPressure(int i, int k_CRegy, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy);
-void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
-double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double CR_energy_spectrum_injection_fraction(int k_CRegy, int source_type, double shock_vel, int return_index_in_bin, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_cosmic_ray_anisotropic_closure_function_threechi(int target, int k_CRegy, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION void inject_cosmic_rays(double CR_energy_to_inject, double injection_velocity, int source_type, int target, double *dir, struct particle_data *pp, struct gas_cell_data *cell, int mode, bool inject_net_flux=true);
 GIZMO_GPU_FUNCTION double evaluate_cr_transport_reductionfactor(int target, int k_CRegy, int mode, struct gas_cell_data *cell);
 double Get_AlfvenMachNumber_Local(int i, double vA_idealMHD_codeunits, int use_shear_corrected_vturb_flag, struct gas_cell_data *cell);
-double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_data *cell);
-double diffusion_coefficient_extrinsic_turbulence(int mode, int target, int k_CRegy, double M_A, double L_scale, double b_muG, double vA_noion, double rho_cgs, double temperature, double cs_thermal, double nh0, double nHe0, double f_ion);
-double diffusion_coefficient_self_confinement(int mode, int target, int k_CRegy, double M_A, double L_scale, double b_muG, double vA_noion, double rho_cgs, double temperature, double cs_thermal, double nh0, double nHe0, double f_ion);
+GIZMO_GPU_FUNCTION double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_CRbin_CR_charge_in_e(int target, int k_CRegy);
 GIZMO_GPU_FUNCTION int return_CRbin_CR_species_ID(int k_CRegy);
 GIZMO_GPU_FUNCTION void CR_cooling_and_losses(int target, double n_elec, double nHcgs, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1019,7 +1082,7 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 bool fire_sn_spawn_ready(int i);
 #endif
 #ifdef MAGNETIC
-void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
+void get_wind_spawn_magnetic_field(int j, int template_index, int mode, Vec3<double>& ny, Vec3<double>& nz, Vec3<double>& dpdir, double d_r);
 #endif
 int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_already_spawned );
 void spawn_sink_wind_feedback(void);
@@ -1166,7 +1229,8 @@ int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char 
 int  gpu_domain_zero_swallow_id(int n);
 #endif
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
-void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
+void gpu_domain_end_decomp(void);                                                     /* end of a decomposition: retain bounded scratch */
+void gpu_domain_release(void);                                                        /* device scratch, at shutdown */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
 peanokey morton_key(peano1D x, peano1D y, peano1D z, int bits);
@@ -1316,10 +1380,21 @@ extern "C" int gizmo_gpu_classify_corridor_slots(const int *send_home_idx, int s
                                                  int *bad_out);
 extern "C" int gizmo_gpu_send_list_any_behind(const int *home_idx, int n_slots, integertime t_now, int *any_behind_out);
 extern "C" int gizmo_gpu_fill_iota(int *d_out, int n, int base, bool fence = true);
+struct GxTopFilterNode {
+    double center[3];
+    double len;
+    double sym_h;
+    int    nextnode;
+    int    sibling;
+    int    is_remote;
+};
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
-                                                   int *q_bad_out);
+                                                   int *q_bad_out,
+                                                   const struct GxTopFilterNode *top_nodes = NULL,
+                                                   int n_top_nodes = 0,
+                                                   double srm_root_half_len = 0.0);
 /* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
 int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);
@@ -1412,6 +1487,19 @@ double return_probability_of_this_forming_sink_from_seed_model(int i);
 
 void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 double mechanical_fb_calculate_eventrates(int i, double dt);
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+double single_star_eventrates(int i, double dt);
+void single_star_events_open(void);
+void single_star_feedback_start(void);
+int single_star_is_alive(int i);
+void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
+void single_star_feedback_prepare(const int *list, int n);
+void single_star_feedback_finish(int loop_ran);
+void single_star_deaths_reduce(const double *loc_diag, double *glob_diag);
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+double single_star_type_ia_converted_gas(int i);
+#endif
+#endif
 double Z_for_stellar_evol(int i);
 #ifdef METALS
 void get_jet_yields(double *yields, int i);
@@ -1493,6 +1581,10 @@ void update_stellarnumber_and_timedistribofstarformation(void);
 void star_direct_gravity_build_table(void);
 void star_direct_gravity_compute(void);
 void star_direct_gravity_free_table(void);
+#endif
+void star_direct_gravity_gpu_release(void);
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+void photoion_per_direction_gpu_release(void);
 #endif
 
 #ifdef SINGLE_STAR_FB_JETS
@@ -1588,6 +1680,10 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pv
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
 void radiation_pressure_winds_consolidated(void);
 #endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+void stella_radiation_pressure(void);
+int stella_radp_star_shines(int i);
+#endif
 
 #if defined(SINK_PARTICLES)
 #endif
@@ -1627,6 +1723,10 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 #endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY > 0)
 void grackle_cache_species_state(int target);
+#endif
+#ifdef SGCHEM_ACTS_ON_GAS
+void sgchem_init(void);            /* cooling/sgchem/sgchem.cc */
+void sgchem_start_cell(int i);
 #endif
 void cooling_parent_routine(void);
 #ifdef NUCLEAR_NETWORK
@@ -1676,7 +1776,15 @@ long long gravity_unshippable_import_count(void);
 int gravity_incomplete_import_example(char *buf, int buflen);
 void gravity_clear_incomplete_import(void);
 void hydro_force(void);
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+void metal_exchange_record_touched(int i);              /* a local cell whose pair count left zero (gradients_loop.cc) */
+int metal_exchange_take_touched(const int **list);
+void metal_exchange_release_touched(void);
+#endif
 void init(void);
+#ifdef HYDRO_REGULAR_GRID
+void init_regular_grid_geometry(void);
+#endif
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1711,6 +1819,7 @@ void open_sn_details_log(void);
 int peano_hilbert_order(void);   /* 1 if it ordered the particles */
 void predict(double time);
 void read_ic(char *fname);
+bool snapshot_reads_sink_accretion_deficit();
 void input_source_filename(char *out, size_t n);   /* which file set this run reads its particles from (IC, or a snapshot when starting from one) */
 long long peek_total_particles_in_input(const char *fname);   /* particle count from an input header, for startup memory sizing; -1 if unreadable */
 void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.cc */
@@ -1763,6 +1872,9 @@ void run(void);
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
 void        gizmo_collect_controlled_stop(void);
+#ifdef KETJU_REGULARIZATION
+int         gizmo_collect_controlled_stop_and_max(int value);   /* the same collective; returns the largest value over the ranks */
+#endif
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
@@ -1770,6 +1882,9 @@ void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect
 void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
 void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
 void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+void photoionization_per_direction(void);  /* collective: Stromgren fronts of the ionising single stars; marks the cells inside */
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 void single_star_records_free_all(void);  /* galaxy_sf/single_star_record.cc */
@@ -1900,6 +2015,7 @@ GIZMO_GPU_FUNCTION inline double rt_diffusion_coefficient(int i, int k_freq, str
 GIZMO_GPU_FUNCTION void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RADTRANSFER
 GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_apply_radpressure_work_cell(int i, double dt_rt, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
@@ -1948,6 +2064,10 @@ GIZMO_GPU_FUNCTION double rt_photoion_chem_return_temperature(int i, double inte
 void rt_update_chemistry(void);
 void rt_get_sigma(void);
 void rt_write_chemistry_stats(void);
+#ifdef RT_IMPLICIT_SCHUR_CORE
+bool rt_chem_step_scratch_cells_dev(int n_cells, struct particle_data *d_P_sub,
+                                    struct gas_cell_data *d_C_sub, const double *d_dt_phys);
+#endif
 #endif
 
 #endif
@@ -1988,6 +2108,9 @@ void subtract_companion_gravity(int i);
 
 
 void hydro_gradient_calc(void);
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+void face_closure_projection_calc(void);
+#endif
 void construct_gradient(Vec3<MyDouble>& grad, int i);
 #ifdef MHD_MODIFIED_GRADIENT
 void mg_gradient_correction_calc(void);
@@ -2105,6 +2228,15 @@ void gizmo_kokkos_finalize(void);
 void gizmo_kokkos_fence(void);   /* best-effort device drain for normal (non-fatal) sync points */
 int  gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes);   /* advisory free/total device memory; 0 = unknown */
 void gizmo_gpu_sync_all(void);
+#ifdef HYDRO_PSEUDOSPECTRAL
+void gizmo_pseudospectral_init(void);
+void gizmo_pseudospectral_hydro_forces(void);
+void gizmo_pseudospectral_advance_to_ti(integertime target_ti);
+void gizmo_pseudospectral_before_first_kick(void);
+void gizmo_pseudospectral_prepare_midstep_snapshot(integertime snap_ti, integertime step_end_ti);
+void gizmo_pseudospectral_restore_after_midstep_snapshot(void);
+void gizmo_pseudospectral_release(void);
+#endif
 #ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
 void hbt_check_parameters(void);
 void hbt_restart_parameters(double time_between_catalogues);
@@ -2117,4 +2249,50 @@ void hbt_fof_members_begin(void);
 void hbt_fof_member(int p, long long grnr);
 void hbt_fof_subfind(int num, void *groups, int ngroups);
 int hbt_next_catalogue_only_number(double scheduled);
+#endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER /* system/ledger.cc. Rows X(id, name in ledger.txt, code unit -> output unit, state): state rows are sums over the particles at output, the others cumulative bookings */
+#ifdef METALS
+#define LEDGER_ROWS_METALS(X) X(LEDGER_MZ_GAS, "MZ_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_MZ_STARS, "MZ_stars_Msun", UNIT_MASS_IN_SOLAR, 1)
+#else
+#define LEDGER_ROWS_METALS(X)
+#endif
+#ifdef EVALPOTENTIAL
+#define LEDGER_ROWS_POTENTIAL(X) X(LEDGER_E_POT, "E_pot_erg", UNIT_ENERGY_IN_CGS, 1)
+#else
+#define LEDGER_ROWS_POTENTIAL(X)
+#endif
+#if defined(OUTPUT_ENERGY_STEP_TRACE) && defined(COOLING) /* energy added by the cooling call, less the hydro work it applies (cooling.cc) */
+#define LEDGER_ROWS_COOLING(X) X(LEDGER_E_COOL, "E_cool_erg", UNIT_ENERGY_IN_CGS, 0)
+#else
+#define LEDGER_ROWS_COOLING(X)
+#endif
+#define LEDGER_ROWS(X) X(LEDGER_M_GAS, "M_gas_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_STARS, "M_stars_Msun", UNIT_MASS_IN_SOLAR, 1) X(LEDGER_M_OTHER, "M_other_Msun", UNIT_MASS_IN_SOLAR, 1) LEDGER_ROWS_METALS(X) \
+    X(LEDGER_E_KIN, "E_kin_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_KIN_NONGAS, "E_kin_nongas_erg", UNIT_ENERGY_IN_CGS, 1) X(LEDGER_E_TH, "E_th_erg", UNIT_ENERGY_IN_CGS, 1) LEDGER_ROWS_POTENTIAL(X) \
+    LEDGER_ROWS_COOLING(X)
+#define LEDGER_ROW_ENUM(id, name, unit, state) id,
+enum ledger_rows {LEDGER_ROWS(LEDGER_ROW_ENUM) LEDGER_NROWS};
+void ledger_init(void);
+void ledger_add(int row, double x, MyIDType id);
+void ledger_output(void);
+unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+int ledger_collect(double *val);
+void energy_step_trace(void);
+#endif
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS /* system/mass_balance_steps.cc */
+#if defined(METALS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#define LEDGER_MASS_NROWS 5 /* M_gas, M_stars, M_other, MZ_gas, MZ_stars */
+#else
+#define LEDGER_MASS_NROWS 3 /* MFV: metal fluxes are applied in hydro_final, mass fluxes at the kicks */
+#endif
+int ledger_mass_rows(double *val, long long *nonfinite);
+void ledger_step_checkpoint(const char *tag, int force);
+#define LEDGER_STEP(tag) ledger_step_checkpoint(tag, 0)
+#endif
+#endif
+#ifndef LEDGER_STEP
+#define LEDGER_STEP(tag)
+#endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_proto.h"
 #endif

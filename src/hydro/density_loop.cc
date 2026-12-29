@@ -30,6 +30,9 @@
 #include "../solids/elastic_physics_functions.h"
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_ghost_safety_factor + hydro_density_redo (post-finalize downstream refresh) */
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
+#ifdef PIC_MHD
+#include "../solids/pic_mhd_functions.h"
+#endif
 #include "density_loop.h"
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
 
@@ -81,7 +84,7 @@ int density_isactive(int n)
     {
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
         if(P[n].SNe_ThisTimeStep>0) return 1;
-#if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
         if(P[n].MassReturn_ThisTimeStep>0) return 1;
 #ifdef GALSF_FB_FIRE_RPROCESS
         if(P[n].RProcessEvent_ThisTimeStep>0) return 1;
@@ -92,6 +95,9 @@ int density_isactive(int n)
 #endif
 #endif
 
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+        if(stella_radp_star_shines(n)) return 1; /* its radiation pressure needs a fresh kernel, comoving or not */
+#endif
 #if defined(GALSF)
         if(P[n].DensityAroundParticle <= 0) return 1;
         if(host_all->ComovingIntegrationOn == 0)
@@ -149,10 +155,16 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
     scalars.max_num_ngb_dev          = host_all->MaxNumNgbDeviation;
     scalars.min_kernel_radius        = host_all->MinKernelRadius;
     scalars.max_kernel_radius        = host_all->MaxKernelRadius;
+#ifdef HYDRO_DIFFERENTIABLE
+    scalars.diff_density_tol         = host_all->DiffDensityTol;
+#endif
 
 #ifdef SINK_PARTICLES
     scalars.sink_ngb_factor          = host_all->SinkNgbFactor;
     scalars.sink_max_accretion_radius = host_all->SinkMaxAccretionRadius;
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+    scalars.regular_grid_kernel_radius = host_all->RegularGridKernelRadius;
 #endif
 
     return scalars;
@@ -164,22 +176,60 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
  * Walks ActiveParticleList, filters with density_isactive (which reads
  * only its own particle), and returns a contiguous std::vector<int> for
  * the runner, in ActiveParticleList order. ============================ */
+namespace {
+int *g_density_act_in = nullptr;
+int *g_density_act_out = nullptr;
+int  g_density_act_cap = 0;
+bool g_density_act_in_use = false;
+} /* anonymous namespace */
+
 std::vector<int> density_build_active_list(void)
 {
     const long n_act = (long) ActiveParticleList.size();
     std::vector<int> active_list_concat;
     if (n_act <= 0) { return active_list_concat; }
 
-#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
+#if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE) /* stella_radp_star_shines reads the stellar tables on the host */
     if (gizmo_particle_storage_is_device_resident()
-        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))
+        && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)
+        && !g_density_act_in_use)
     {
+        struct ActUseGuard {
+            bool &f;
+            explicit ActUseGuard(bool &flag) : f(flag) {f = true;}
+            ~ActUseGuard() {f = false;}
+        } act_guard(g_density_act_in_use);
+
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
-        int *d_in = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_in");
-        int *d_out = d_in ? (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "density_act_out") : nullptr;
-        unsigned char *d_flags = d_out ? (unsigned char *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(unsigned char), "density_act_flags") : nullptr;
-        int *d_count = d_flags ? (int *) gizmo_gpu_alloc_device(sizeof(int), "density_act_cnt") : nullptr;
-        if (d_count) {
+        const int n_i = (int) n_act;
+        if (n_i > g_density_act_cap) {
+            const size_t want_b = (size_t)n_i * sizeof(int);
+            if (gizmo_device_has_room(2 * want_b, 0.5)) {
+                size_t grow = (g_density_act_cap > 0 && n_i < g_density_act_cap * 2) ? (size_t)g_density_act_cap * 2 : (size_t)n_i;
+                int *ni = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "density_act_in");
+                int *no = ni ? (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "density_act_out") : nullptr;
+                if ((!ni || !no) && grow > (size_t)n_i) {
+                    if (no) { gizmo_gpu_free_device(no); }
+                    if (ni) { gizmo_gpu_free_device(ni); }
+                    grow = (size_t)n_i;
+                    ni = (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "density_act_in");
+                    no = ni ? (int *) gizmo_gpu_alloc_device(grow * sizeof(int), "density_act_out") : nullptr;
+                }
+                if (ni && no) {
+                    if (g_density_act_out) { gizmo_gpu_free_device(g_density_act_out); }
+                    if (g_density_act_in)  { gizmo_gpu_free_device(g_density_act_in); }
+                    g_density_act_in = ni;
+                    g_density_act_out = no;
+                    g_density_act_cap = (int)grow;
+                } else {
+                    if (no) { gizmo_gpu_free_device(no); }
+                    if (ni) { gizmo_gpu_free_device(ni); }
+                }
+            }
+        }
+        int *d_in = (g_density_act_cap >= n_i) ? g_density_act_in : nullptr;
+        int *d_out = (g_density_act_cap >= n_i) ? g_density_act_out : nullptr;
+        if (d_in && d_out) {
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             struct particle_data *kp = P;
@@ -187,17 +237,17 @@ std::vector<int> density_build_active_list(void)
             const integertime k_ti_current = host_all->Ti_Current;
             const int k_comoving = host_all->ComovingIntegrationOn;
             const int k_flag_fullstep = Flag_FullStep;
-            const int n_i = (int) n_act;
             (void)k_ti_current; (void)k_comoving; (void)k_flag_fullstep;
             bool gpu_ok = false;
             try {
                 Kokkos::deep_copy(exec,
                                   Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t)n_i),
                                   Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_i));
-                Kokkos::parallel_for("density_active_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_i),
-                                     KOKKOS_LAMBDA(const int k) {
+                int h_count = 0;
+                Kokkos::parallel_scan("density_active_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_i),
+                                      KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
                     const int n = d_in[k];
-                    unsigned char act = 0;
+                    int act = 0;
                     do {
                         if (kp[n].TimeBin < 0) { break; }
                         if (kp[n].Type == 0) { if (kc && kc[n].recent_refinement_flag == 1) { act = 1; break; } }
@@ -225,7 +275,7 @@ std::vector<int> density_build_active_list(void)
                         if (is_galsf_stellar_candidate_type(kp[n].Type, k_comoving) && (kp[n].Mass > 0)) {
   #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
                             if (kp[n].SNe_ThisTimeStep > 0) { act = 1; break; }
-    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+    #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
                             if (kp[n].MassReturn_ThisTimeStep > 0) { act = 1; break; }
       #ifdef GALSF_FB_FIRE_RPROCESS
                             if (kp[n].RProcessEvent_ThisTimeStep > 0) { act = 1; break; }
@@ -252,22 +302,9 @@ std::vector<int> density_build_active_list(void)
 #endif
                         if (kp[n].Type == 0 && kp[n].Mass > 0) { act = 1; break; }
                     } while (0);
-                    d_flags[k] = act;
-                });
-                Kokkos::parallel_scan("density_active_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_i),
-                                      KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
-                    const int f = (int) d_flags[k];
-                    if (final_pass) {
-                        if (f) { d_out[before] = d_in[k]; }
-                        if (k == n_i - 1) { d_count[0] = before + f; }
-                    }
-                    before += f;
-                });
-                int h_count = 0;
-                Kokkos::deep_copy(exec,
-                                  Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
-                                  Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
-                exec.fence("density_active_filter_count");
+                    if (final_pass && act) { d_out[before] = n; }
+                    before += act;
+                }, h_count);
                 if (h_count >= 0 && h_count <= n_i) {
                     active_list_concat.resize((size_t) h_count);
                     if (h_count > 0) {
@@ -285,16 +322,8 @@ std::vector<int> density_build_active_list(void)
                 catch (const std::exception &) {}
                 gpu_ok = false;
             }
-            gizmo_gpu_free_device(d_count);
-            gizmo_gpu_free_device(d_flags);
-            gizmo_gpu_free_device(d_out);
-            gizmo_gpu_free_device(d_in);
             if (gpu_ok) { return active_list_concat; }
             active_list_concat.clear();
-        } else {
-            if (d_flags) { gizmo_gpu_free_device(d_flags); }
-            if (d_out)   { gizmo_gpu_free_device(d_out); }
-            if (d_in)    { gizmo_gpu_free_device(d_in); }
         }
     }
 #endif
@@ -443,7 +472,8 @@ int                  g_density_hbm_gas_cap = 0;
 
 struct DensityNvtFailRecord;
 namespace {
-static constexpr int DENSITY_GPU_POOL_RETAIN_MAX = 131072;
+static constexpr int DENSITY_GPU_POOL_RETAIN_MAX    = 131072;
+static constexpr int DENSITY_GPU_PRE_IDX_RETAIN_MAX = 4194304; /* 16 MiB */
 int                      *g_density_pre_idx      = nullptr;
 int                       g_density_pre_cap      = 0;
 int                      *g_density_fin_idx      = nullptr;
@@ -459,13 +489,20 @@ bool                      g_density_fin_in_use   = false;
 
 extern "C" int density_gpu_pools_trim_if_idle(void)
 {
-    int trimmed = 0;
+    int trimmed = gx_qbuild_pool_trim_if_idle();
+    const bool trim_act = (!g_density_act_in_use && (g_density_act_in != nullptr || g_density_act_out != nullptr));
     const bool trim_pre = (!g_density_pre_in_use && g_density_pre_idx != nullptr);
     const bool trim_fin = (!g_density_fin_in_use &&
                            (g_density_fin_idx != nullptr || g_density_fin_acc != nullptr ||
                             g_density_fin_h != nullptr || g_density_fin_nvt != nullptr ||
                             g_density_fin_fail != nullptr));
-    if (trim_pre || trim_fin) { Kokkos::fence("density_gpu_pools_trim"); }
+    if (trim_act || trim_pre || trim_fin) { Kokkos::fence("density_gpu_pools_trim"); }
+    if (trim_act) {
+        if (g_density_act_out) { gizmo_gpu_free_device(g_density_act_out); g_density_act_out = nullptr; }
+        if (g_density_act_in)  { gizmo_gpu_free_device(g_density_act_in);  g_density_act_in  = nullptr; }
+        g_density_act_cap = 0;
+        trimmed = 1;
+    }
     if (trim_pre) {
         gizmo_gpu_free_device(g_density_pre_idx);
         g_density_pre_idx = nullptr;
@@ -487,7 +524,8 @@ extern "C" int density_gpu_pools_trim_if_idle(void)
 
 void density_hbm_gas_mirror_release(void)
 {
-    bool any_dev = (g_density_pre_idx != nullptr || g_density_fin_idx != nullptr ||
+    bool any_dev = (g_density_act_in != nullptr || g_density_act_out != nullptr ||
+                    g_density_pre_idx != nullptr || g_density_fin_idx != nullptr ||
                     g_density_fin_acc != nullptr || g_density_fin_h != nullptr ||
                     g_density_fin_nvt != nullptr || g_density_fin_fail != nullptr);
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
@@ -501,6 +539,9 @@ void density_hbm_gas_mirror_release(void)
         g_density_hbm_gas_cap = 0;
     }
 #endif
+    if(g_density_act_out)  { gizmo_gpu_free_device(g_density_act_out);  g_density_act_out = nullptr; }
+    if(g_density_act_in)   { gizmo_gpu_free_device(g_density_act_in);   g_density_act_in = nullptr; }
+    g_density_act_cap = 0;
     if(g_density_pre_idx)  { gizmo_gpu_free_device(g_density_pre_idx);  g_density_pre_idx = nullptr; }
     g_density_pre_cap = 0;
     if(g_density_fin_fail) { gizmo_gpu_free_device(g_density_fin_fail); g_density_fin_fail = nullptr; }
@@ -652,6 +693,9 @@ struct DensityNvtFailRecord {
     int    failed;
     int    particle_idx;
     double trace_initial;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *swept_volume_limiter_counts; /* host- and device-accessible; set when the record is staged */
+#endif
 };
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
@@ -674,6 +718,9 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
     double k_time,
     double k_time_begin,
     int k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+    double k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     double k_timestep,
 #endif
@@ -767,6 +814,8 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
         if (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[i].Type) && IS_DUST_GRAIN(kp[i].Type)) {
             bnorm = (accum.Gas_BWeight > 0) ? 1 / accum.Gas_BWeight : 0;
         }
+    #elif defined(PIC_MHD)
+        bnorm = pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
         for (int k = 0; k < 3; k++) kp[i].Gas_B[k] = (MyFloat)(bnorm * accum.Gas_B[k]);
   #endif
@@ -840,6 +889,9 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
             kc[i].FaceClosureError = (MyFloat)face_closure_val;
 #endif
         }
+        if (density_stencil_is_one_sided(h, (double)accum.Ngb, accum.NV_T, accum.NV_T_face_weights)) {
+            kc[i].ConditionNumber = (MyFloat)CONDITION_NUMBER_ONE_SIDED_STENCIL;
+        }
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
         const double face_in[3] = { (double)accum.NV_T_face_weights[0],
                                     (double)accum.NV_T_face_weights[1],
@@ -864,12 +916,46 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
   #if ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
             {
+    #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
+                const double eps_pvel = 0.0;
+    #elif defined(HYDRO_EPS_PVEL_VAL)
+                const double eps_pvel = (double)(HYDRO_EPS_PVEL_VAL);
+    #else
                 const double eps_pvel = 0.3;
+    #endif
                 for (int k = 0; k < 3; ++k) {
                     kc[i].ParticleVel[k] = (MyFloat)(
                         (double)kc[i].VelPred[k] * (1.0 - eps_pvel)
                         + (double)kc[i].ParticleVel[k] * (eps_pvel / (double)kc[i].Density));
                 }
+  #if defined(HYDRO_LLOYD_STEERING_CHI)
+                {
+                    const double h_ll = (double)kp[i].KernelRadius;
+                    const double ngb_ll = DMAX((double)kp[i].NumNgb, 1.0);
+                    const double V0_ll = VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims(h_ll) / ngb_ll;
+                    const double R_ll = pow(V0_ll, 1.0 / (double)NUMDIMS);
+                    const double dfac_ll = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                    const double dxc0 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[0];
+                    const double dxc1 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[1];
+                    const double dxc2 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[2];
+                    const double d_norm = sqrt(dxc0 * dxc0 + dxc1 * dxc1 + dxc2 * dxc2);
+#ifdef HYDRO_LLOYD_DEADZONE_ETA
+                    const double eta_ll = (double)(HYDRO_LLOYD_DEADZONE_ETA);
+#else
+                    const double eta_ll = 0.03;
+#endif
+                    if (d_norm > 0.5 * eta_ll * R_ll && R_ll > 0.0) {
+                        double f_ramp = (d_norm / (eta_ll * R_ll)) - 0.5;
+                        if (f_ramp > 1.0) f_ramp = 1.0;
+                        const double g_ll = (double)(EOS_GAMMA);
+                        const double cs_ll = sqrt(g_ll * (g_ll - 1.0) * DMAX((double)kc[i].InternalEnergyPred, 0.0)) * k_cf_atime;
+                        const double mag_ll = ((double)(HYDRO_LLOYD_STEERING_CHI)) * cs_ll * f_ramp * DMIN(d_norm / (0.25 * R_ll), 1.0);
+                        kc[i].ParticleVel[0] += (MyFloat)(mag_ll * (dxc0 / d_norm));
+                        if (NUMDIMS >= 2) kc[i].ParticleVel[1] += (MyFloat)(mag_ll * (dxc1 / d_norm));
+                        if (NUMDIMS >= 3) kc[i].ParticleVel[2] += (MyFloat)(mag_ll * (dxc2 / d_norm));
+                    }
+                }
+  #endif
             }
   #elif (HYDRO_FIX_MESH_MOTION==7)
             kc[i].ParticleVel[0] = kc[i].VelPred[0];
@@ -956,6 +1042,16 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
             }
         }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if (k_regular_grid_cell_vol > 0.0) {
+            kc[i].Density = (MyFloat)((double)kp[i].Mass / k_regular_grid_cell_vol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+            kc[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+            kc[i].FaceClosureError = 0;
+#endif
+        }
+#endif
         double Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
         (void)Volume_0;
 
@@ -974,6 +1070,39 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR)
         kc[i].Density /= kc[i].FaceClosureError;
+#endif
+
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+        Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
+        kc[i].Volume_Target = Volume_0;
+        if ((k_time == k_time_begin && k_restart_flag != 2 && !(kc[i].Volume_ExplicitInt > 0))
+            || !(kc[i].Volume_ExplicitInt > 0) || !isfinite(kc[i].Volume_ExplicitInt)) {
+            kc[i].Volume_ExplicitInt = Volume_0;
+            kc[i].Volume_Pred = Volume_0;
+        } else {
+            double v_use = (kc[i].Volume_Pred > 0 && isfinite(kc[i].Volume_Pred))
+                                 ? (double)kc[i].Volume_Pred
+                                 : (double)kc[i].Volume_ExplicitInt;
+#if (NUMDIMS == 1)
+            const double v_clamp_lo = 0.50 * Volume_0, v_clamp_hi = 2.00 * Volume_0;
+#else
+            const double v_clamp_lo = 0.15 * Volume_0, v_clamp_hi = 6.00 * Volume_0;
+#endif
+            if (Volume_0 > 0.0) {
+                if (v_use < v_clamp_lo) {
+                    v_use = v_clamp_lo;
+                    kc[i].Volume_Pred = v_use;
+                    kc[i].Volume_ExplicitInt = v_use;
+                    swept_volume_limiter_count(d_fail ? d_fail->swept_volume_limiter_counts : nullptr, SWEPT_VOLUME_LIMITER_CLAMP_LOW);
+                } else if (v_use > v_clamp_hi) {
+                    v_use = v_clamp_hi;
+                    kc[i].Volume_Pred = v_use;
+                    kc[i].Volume_ExplicitInt = v_use;
+                    swept_volume_limiter_count(d_fail ? d_fail->swept_volume_limiter_counts : nullptr, SWEPT_VOLUME_LIMITER_CLAMP_HIGH);
+                }
+            }
+            kc[i].Density = (MyFloat)((double)kp[i].Mass / v_use);
+        }
 #endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
@@ -1098,13 +1227,37 @@ int DensitySpec::apply_active_writeback_iterative_device(
     auto* aux = static_cast<Aux*>(args.aux);
     if (!aux || n_all <= 0 || !d_index || !d_accum || !d_radius || !args.P) { return 0; }
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
-    DensityNvtFailRecord *d_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+    bool owned_fail = false;
+    bool using_pool_fail = false;
+    DensityNvtFailRecord *d_fail = nullptr;
+    if (!g_density_fin_in_use) {
+        if (!g_density_fin_fail) {
+            g_density_fin_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+        }
+        if (g_density_fin_fail) {
+            g_density_fin_in_use = true;
+            using_pool_fail = true;
+            d_fail = g_density_fin_fail;
+        }
+    }
+    if (!d_fail) {
+        d_fail = (DensityNvtFailRecord *) gizmo_gpu_alloc_device(sizeof(DensityNvtFailRecord), "density_moded_fin_fail");
+        owned_fail = (d_fail != nullptr);
+    }
     if (!d_fail) { return 0; }
+    auto release_fail_buf = [&]() {
+        if (using_pool_fail) { g_density_fin_in_use = false; using_pool_fail = false; }
+        else if (owned_fail && d_fail) { gizmo_gpu_free_device(d_fail); d_fail = nullptr; owned_fail = false; }
+    };
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    const DensityNvtFailRecord zero_fail = {0, -1, 0.0, swept_volume_limiter_counts()};
+#else
     const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+#endif
     bool stage_ok = false;
     try {
         Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
@@ -1119,7 +1272,7 @@ int DensitySpec::apply_active_writeback_iterative_device(
         stage_ok = false;
     }
     if (!stage_ok) {
-        gizmo_gpu_free_device(d_fail);
+        release_fail_buf();
         return 0;
     }
 
@@ -1130,6 +1283,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
     const double k_time = host_all->Time;
     const double k_time_begin = host_all->TimeBegin;
     const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+    const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     const double k_timestep = host_all->TimeStep;
 #endif
@@ -1150,6 +1306,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
                 i, d_accum[slot], d_radius[slot], nvt_opt,
                 kp, kc, eos_tables,
                 k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                 k_timestep,
 #endif
@@ -1170,7 +1329,7 @@ int DensitySpec::apply_active_writeback_iterative_device(
         }
         launch_ok = false;
     }
-    gizmo_gpu_free_device(d_fail);
+    release_fail_buf();
 
     if (!launch_ok) {
         aux->device_finalize_failed = 1;
@@ -1305,7 +1464,11 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             const struct EosTableView eos_tables = eos_tables_view();
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            const DensityNvtFailRecord zero_fail = {0, -1, 0.0, swept_volume_limiter_counts()};
+#else
             const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+#endif
             bool stage_ok = false;
             try {
                 Kokkos::deep_copy(exec,
@@ -1343,6 +1506,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const double k_time = host_all->Time;
             const double k_time_begin = host_all->TimeBegin;
             const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+            const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
             const double k_timestep = host_all->TimeStep;
 #endif
@@ -1361,6 +1527,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                     i, d_acc[slot], d_h[slot], nvt_opt,
                     kp, kc, eos_tables,
                     k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                    k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                     k_timestep,
 #endif
@@ -1512,6 +1681,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 /* BPred stores the extensive field B*V. */
                 bnorm=(accum.Gas_BWeight>0)?1/accum.Gas_BWeight:0;
             }
+    #elif defined(PIC_MHD)
+            /* BPred stores the extensive field B*V; Shepard-normalize by sum_j V_j W_ij. */
+            bnorm=pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
             for(int k=0;k<3;k++) P[i].Gas_B[k]=(MyFloat)(bnorm*accum.Gas_B[k]);
   #endif
@@ -1593,6 +1765,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 CellP[i].FaceClosureError = (MyFloat)face_closure_val;
 #endif
             }
+            if (density_stencil_is_one_sided(h, (double)accum.Ngb, accum.NV_T, accum.NV_T_face_weights)) {
+                CellP[i].ConditionNumber = (MyFloat)CONDITION_NUMBER_ONE_SIDED_STENCIL;
+            }
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
             const double face_in[3] = { (double)accum.NV_T_face_weights[0],
                                         (double)accum.NV_T_face_weights[1],
@@ -1622,13 +1797,47 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 set_mesh_motion(i);
   #elif ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
                 {
+    #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
+                    const double eps_pvel = 0.0;
+    #elif defined(HYDRO_EPS_PVEL_VAL)
+                    const double eps_pvel = (double)(HYDRO_EPS_PVEL_VAL);
+    #else
                     const double eps_pvel = 0.3;
+    #endif
                     /* legacy: CellP[i].ParticleVel = CellP[i].VelPred*(1-eps) + CellP[i].ParticleVel*(eps/Density) */
                     for (int k = 0; k < 3; ++k) {
                         CellP[i].ParticleVel[k] = (MyFloat)(
                             (double)CellP[i].VelPred[k] * (1.0 - eps_pvel)
                             + (double)CellP[i].ParticleVel[k] * (eps_pvel / (double)CellP[i].Density));
                     }
+  #if defined(HYDRO_LLOYD_STEERING_CHI)
+                    {
+                        const double h_ll = (double)P[i].KernelRadius;
+                        const double ngb_ll = DMAX((double)P[i].NumNgb, 1.0);
+                        const double V0_ll = VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims(h_ll) / ngb_ll;
+                        const double R_ll = pow(V0_ll, 1.0 / (double)NUMDIMS);
+                        const double dfac_ll = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                        const double dxc0 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[0];
+                        const double dxc1 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[1];
+                        const double dxc2 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[2];
+                        const double d_norm = sqrt(dxc0 * dxc0 + dxc1 * dxc1 + dxc2 * dxc2);
+#ifdef HYDRO_LLOYD_DEADZONE_ETA
+                        const double eta_ll = (double)(HYDRO_LLOYD_DEADZONE_ETA);
+#else
+                        const double eta_ll = 0.03;
+#endif
+                        if (d_norm > 0.5 * eta_ll * R_ll && R_ll > 0.0) {
+                            double f_ramp = (d_norm / (eta_ll * R_ll)) - 0.5;
+                            if (f_ramp > 1.0) f_ramp = 1.0;
+                            const double g_ll = (double)(EOS_GAMMA);
+                            const double cs_ll = sqrt(g_ll * (g_ll - 1.0) * DMAX((double)CellP[i].InternalEnergyPred, 0.0)) * host_all->cf_atime;
+                            const double mag_ll = ((double)(HYDRO_LLOYD_STEERING_CHI)) * cs_ll * f_ramp * DMIN(d_norm / (0.25 * R_ll), 1.0);
+                            CellP[i].ParticleVel[0] += (MyFloat)(mag_ll * (dxc0 / d_norm));
+                            if (NUMDIMS >= 2) CellP[i].ParticleVel[1] += (MyFloat)(mag_ll * (dxc1 / d_norm));
+                            if (NUMDIMS >= 3) CellP[i].ParticleVel[2] += (MyFloat)(mag_ll * (dxc2 / d_norm));
+                        }
+                    }
+  #endif
                 }
   #elif (HYDRO_FIX_MESH_MOTION==7)
                 CellP[i].ParticleVel[0] = CellP[i].VelPred[0];
@@ -1717,6 +1926,16 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 }
             }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+            if (host_all->RegularGridCellVol > 0.0) {
+                CellP[i].Density = (MyFloat)((double)P[i].Mass / host_all->RegularGridCellVol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+                CellP[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+                CellP[i].FaceClosureError = 0;
+#endif
+            }
+#endif
             double Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
 
 #ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
@@ -1738,6 +1957,42 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             /* FaceClosureError stays dimensionless and must not be overwritten with a cell volume: without the surface
                correction the face reconstruction reads it as a leak fraction (a volume there forced first-order faces
                everywhere); with it, it holds the surface volume factor applied above */
+
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
+            CellP[i].Volume_Target = Volume_0;
+            if ((host_all->Time == host_all->TimeBegin && RestartFlag != 2 && !(CellP[i].Volume_ExplicitInt > 0))
+                || !(CellP[i].Volume_ExplicitInt > 0) || !isfinite(CellP[i].Volume_ExplicitInt)) {
+                CellP[i].Volume_ExplicitInt = Volume_0;
+                CellP[i].Volume_Pred = Volume_0;
+            } else {
+                double v_use = (CellP[i].Volume_Pred > 0 && isfinite(CellP[i].Volume_Pred))
+                                     ? (double)CellP[i].Volume_Pred
+                                     : (double)CellP[i].Volume_ExplicitInt;
+                /* Guard against extreme shock-front volume divergence vs kernel volume (e.g. 10^9 LeBlanc blast
+                 * where h_i changes by 10^3 across 4 neighbors in a single step), while remaining 100% inactive
+                 * across all smooth / subsonic / moderate-Mach and sheared 2D/3D flows! */
+#if (NUMDIMS == 1)
+                const double v_clamp_lo = 0.50 * Volume_0, v_clamp_hi = 2.00 * Volume_0;
+#else
+                const double v_clamp_lo = 0.15 * Volume_0, v_clamp_hi = 6.00 * Volume_0;
+#endif
+                if (Volume_0 > 0.0) {
+                    if (v_use < v_clamp_lo) {
+                        v_use = v_clamp_lo;
+                        CellP[i].Volume_Pred = v_use;
+                        CellP[i].Volume_ExplicitInt = v_use;
+                        swept_volume_limiter_count(swept_volume_limiter_counts(), SWEPT_VOLUME_LIMITER_CLAMP_LOW);
+                    } else if (v_use > v_clamp_hi) {
+                        v_use = v_clamp_hi;
+                        CellP[i].Volume_Pred = v_use;
+                        CellP[i].Volume_ExplicitInt = v_use;
+                        swept_volume_limiter_count(swept_volume_limiter_counts(), SWEPT_VOLUME_LIMITER_CLAMP_HIGH);
+                    }
+                }
+                CellP[i].Density = (MyFloat)((double)P[i].Mass / v_use);
+            }
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
             Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
@@ -1916,7 +2171,7 @@ void density(void)
             && !gizmo_gpu_default_space_is_host()
             && (hbm_default_pre || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
         {
-            const bool retain_pre = (!g_density_pre_in_use && n_act_pre <= DENSITY_GPU_POOL_RETAIN_MAX);
+            const bool retain_pre = (!g_density_pre_in_use && n_act_pre <= DENSITY_GPU_PRE_IDX_RETAIN_MAX);
             int *d_idx = nullptr;
             bool using_pre_pool = false;
             struct DensityPrePoolGuard {
@@ -1935,7 +2190,7 @@ void density(void)
                         g_density_pre_idx = nullptr;
                         g_density_pre_cap = 0;
                     }
-                    const int cap = ((int)n_act_pre < 1024) ? 1024 : std::min(DENSITY_GPU_POOL_RETAIN_MAX, (int)n_act_pre + ((int)n_act_pre >> 1));
+                    const int cap = ((int)n_act_pre < 1024) ? 1024 : std::min(DENSITY_GPU_PRE_IDX_RETAIN_MAX, (int)n_act_pre + ((int)n_act_pre >> 1));
                     g_density_pre_idx = (int *) gizmo_gpu_alloc_device((size_t)cap * sizeof(int), "density_prepass_idx");
                     if (g_density_pre_idx) { g_density_pre_cap = cap; }
                 }
@@ -1953,6 +2208,9 @@ void density(void)
                 struct particle_data *kp = P;
                 const double k_max_kr = host_all->MaxKernelRadius;
                 const double k_atime = host_all->cf_atime;
+#if HYDRO_REGULAR_GRID_STATIC
+                const double k_rg_kr = host_all->RegularGridKernelRadius;
+#endif
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
                 const double k_coupling_maxsoft = 2.0 / (((host_all->UnitLength_in_cm / host_all->HubbleParam) / 3.085678e21) * k_atime);
 #endif
@@ -1974,6 +2232,12 @@ void density(void)
 #if (SINGLE_STAR_SINK_FORMATION & 8)
                         kp[i].Sink_Ngb_Flag = 0;
 #endif
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+                        if (kp[i].Type == 0 && k_rg_kr > 0.0) {
+                            kp[i].KernelRadius = (MyFloat)k_rg_kr;
+                            return;
+                        }
 #endif
                         double maxsoft = k_max_kr;
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
@@ -2040,6 +2304,11 @@ void density(void)
                 (P[i].KernelRadius > 0.99 * maxsoft)) {
                 P[i].KernelRadius = 0.99 * maxsoft;
             }
+#if HYDRO_REGULAR_GRID_STATIC
+            if (P[i].Type == 0 && host_all->RegularGridKernelRadius > 0.0) {
+                P[i].KernelRadius = (MyFloat)host_all->RegularGridKernelRadius;
+            }
+#endif
         }
         }
     }
@@ -2084,6 +2353,87 @@ void density(void)
     if (runner_completed) {
         finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all) != 0);
     }
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(HYDRO_VOLUME_CORRECTIONS)
+    {
+        /* Make admission collective across MPI_COMM_WORLD before the volume-sum Allreduce so a
+         * rank-local failure in density_finalize_post_runner cannot leave some ranks entering
+         * MPI_Allreduce while others skip it. Where particle storage is device-resident, the sum
+         * and the rescale run on the device (a host sweep would page all of CellP back every
+         * step); the start-up step, which also resets the explicit volumes and the EOS state
+         * through host-only routines, runs on the host on every rank (the shared storage is host
+         * accessible, and it happens once). So a GPU run starts from, and keeps, the same
+         * normalised volumes as a host run. Placement is per rank, so the choice is per rank. */
+        int swept_vol_ok = (runner_completed && finalize_ok) ? 1 : 0;
+        if (NTask > 1) {
+            MPI_Allreduce(MPI_IN_PLACE, &swept_vol_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+        if (swept_vol_ok) {
+            const bool init_step = (host_all->Time == host_all->TimeBegin && RestartFlag != 2);
+            const bool on_device = !init_step && gizmo_particle_storage_is_device_resident();
+            const Kokkos::DefaultExecutionSpace exec;
+            double local_vsum = 0.0;
+            if (on_device) {
+                const struct particle_data *kp = P;
+                const struct gas_cell_data *kc = CellP;
+                exec.fence("density_swept_vol_sum_pre");
+                Kokkos::parallel_reduce("density_swept_vol_sum", Kokkos::RangePolicy<>(exec, 0, N_gas),
+                    KOKKOS_LAMBDA(const int i, double &s) {
+                        if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {s += (double)kc[i].Volume_Target;}
+                    }, local_vsum);
+                exec.fence("density_swept_vol_sum");
+            } else {
+                for (int i = 0; i < N_gas; i++) {
+                    if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
+                        local_vsum += (double)CellP[i].Volume_Target;
+                    }
+                }
+            }
+            double global_vsum = 0.0;
+            MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+            v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+            v_box *= (double)boxSize_Z;
+#endif
+            double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+            /* Only apply global box-volume normalization when total kernel volume agrees with v_box to within 0.5%
+             * (smooth periodic boxes); across extreme unresolved 10^3 shock jumps (e.g. 1D LeBlanc contact where the
+             * 2 unsmoothed jump cells inflate global_vsum by ~2%), rescaling every cell globally would shift the
+             * uniform upstream plateau rho = 1 by -2%! */
+            if (fabs(v_scale - 1.0) > 5.0e-3) {
+                v_scale = 1.0;
+            }
+            if (on_device) {
+                if (v_scale != 1.0) {
+                    const struct particle_data *kp = P;
+                    struct gas_cell_data *kc = CellP;
+                    Kokkos::parallel_for("density_swept_vol_scale", Kokkos::RangePolicy<>(exec, 0, N_gas),
+                        KOKKOS_LAMBDA(const int i) {
+                            if (kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].Volume_Target > 0) {kc[i].Volume_Target *= v_scale;}
+                        });
+                    exec.fence("density_swept_vol_scale");
+                }
+            } else {
+            for (int i = 0; i < N_gas; i++) {
+                if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
+                    CellP[i].Volume_Target *= v_scale;
+#if !defined(INPUT_READ_IC_DENSITY)
+                    if (init_step) {
+                        CellP[i].Volume_ExplicitInt = CellP[i].Volume_Target;
+                        CellP[i].Volume_Pred = CellP[i].Volume_Target;
+                        CellP[i].Density = (MyFloat)((double)P[i].Mass / (double)CellP[i].Volume_Pred);
+                        refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+                    }
+#endif
+                }
+            }
+            }
+            gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "density_swept_vol_from_host");
+        }
+    }
+#endif
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
         + aux.per_active_final_h.capacity() * sizeof(double)

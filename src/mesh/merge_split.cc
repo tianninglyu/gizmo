@@ -119,6 +119,48 @@ static inline double merge_kinetic_dissipation_fraction(int i, int j)
 #endif /* define a mass threshold for this model above which a 'hyper-element' has accreted enough to be treated as 'normal' */
 
 
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+#ifdef FIRE_BHS
+/*! Galaxy simulations with black holes: the maximum cell size is enforced only around a chosen center, or gas expanding into the vacuum outside the high-resolution
+    region is refined without limit. The center is the most massive black hole above some minimum mass (none: nothing is enforced). To use a different region, change
+    only the two values and the routine here (e.g. All.SpecialParticle_Position_ForRefinement holds the position of a 'special' particle, if those are used). */
+#define MAX_RESOLUTION_REGION_RADIUS_IN_KPC (100.)          /* physical */
+#define MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR (1.e5)
+static int MaxResolutionRegion_IsSet = 0;
+static Vec3<double> MaxResolutionRegion_Center;
+static void set_max_resolution_region(void) /* called by all tasks at the start of each merge/split pass */
+{
+    struct {double mass; int task;} local = {MAX_RESOLUTION_REGION_MIN_SINK_MASS_IN_SOLAR / UNIT_MASS_IN_SOLAR, -1}, global;
+    double center[3] = {0,0,0};
+    for(int i = 0; i < NumPart; i++)
+    {
+        if((P[i].Type != 5) || !(P[i].Mass > 0) || !(P[i].Sink_Mass > local.mass)) {continue;}
+        local.mass = P[i].Sink_Mass; local.task = ThisTask; for(int k = 0; k < 3; k++) {center[k] = P[i].Pos[k];}
+    }
+    if(local.task < 0) {local.mass = -1; local.task = ThisTask;} /* none on this task */
+    MPI_Allreduce(&local, &global, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    MPI_Bcast(center, 3, MPI_DOUBLE, global.task, MPI_COMM_WORLD);
+    MaxResolutionRegion_IsSet = (global.mass > 0); MaxResolutionRegion_Center = {center[0], center[1], center[2]};
+}
+#endif
+
+/*! Does a gas cell with the density of cell i and the given mass exceed 'tolerance' times the mass at which its size (Mass/Density)^(1/NUMDIMS) equals the
+    value of the flag, a physical length in code units? Cells split above a tolerance of 2, and do not merge above 0.5, whatever the other criteria ask for. */
+static int mass_exceeds_spatial_resolution_limit(int i, double mass, double tolerance)
+{
+    if((P[i].Type != 0) || !(CellP[i].Density > 0)) {return 0;}
+    double dx_max = (MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) / All.cf_atime; // density is co-moving, so convert the physical size to co-moving
+#ifdef FIRE_BHS
+    if(!MaxResolutionRegion_IsSet) {return 0;}
+    Vec3<double> dp = {P[i].Pos[0] - MaxResolutionRegion_Center[0], P[i].Pos[1] - MaxResolutionRegion_Center[1], P[i].Pos[2] - MaxResolutionRegion_Center[2]}; nearest_xyz(dp);
+    double r = dp.norm() * All.cf_atime * UNIT_LENGTH_IN_KPC / MAX_RESOLUTION_REGION_RADIUS_IN_KPC;
+    if(r > 1) {dx_max *= pow(r, 4);} // steep ramp, so the limit quickly becomes irrelevant outside of the region
+#endif
+    return (mass >= tolerance * CellP[i].Density * pow(dx_max, NUMDIMS)) ? 1 : 0;
+}
+#endif
+
+
 /*! Here we can insert any desired criteria for particle mergers: by default, this will occur
     when particles fall below some minimum mass threshold */
 int does_particle_need_to_be_merged(int i)
@@ -137,6 +179,9 @@ int does_particle_need_to_be_merged(int i)
 #else
 #ifdef GRAIN_RDI_TESTPROBLEM
     return 0;
+#endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 0.5)) {return 0;} // before the criteria below: a merger is considered first, so would prevent the split
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
     if(P[i].Type==4) {return evaluate_starstar_merger_for_starcluster_eligibility(i);}
@@ -190,6 +235,9 @@ int does_particle_need_to_be_split(int i)
     if(P[i].Type==4) {return 0;}
 #endif
     if(P[i].Mass >= (All.MaxMassForParticleSplit*target_mass_renormalization_factor_for_mergesplit(i,1))) {return 1;}
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+    if(mass_exceeds_spatial_resolution_limit(i, P[i].Mass, 2.)) {return 1;}
+#endif
 #ifdef PARTICLE_MERGE_SPLIT_TRUELOVE_REFINEMENT
     if(P[i].Type == 0)
     {
@@ -359,9 +407,225 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 /* a star pair can merge only inside this many of the larger of their two softenings (evaluate_starstar_merger_for_starcluster_particle_pair) */
 #define STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS 1.
 #endif
+#if MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE
+/*! Clip ultra-diffuse gas cells that have escaped far outside the high-resolution zoom-in PM region at low redshift.
+    Opt-in via MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS (auto-enabled in FIRE_PHYSICS_DEFAULTS=3 for periodic PM zoom-ins;
+    set =0 to disable). Strictly gated so it can never fire on uniform boxes or erode the zoom-in region from outside in:
+    (1) cosmological periodic run with valid OmegaBaryon, Hubble, BoxSize;
+    (2) z < 5 (All.Time > 1/6);
+    (3) high-res PM region spans < 0.55 * BoxSize (true zoom-in, not a uniform box);
+    (4) periodic minimum-image distance outside the high-res cube > max(0.025 * BoxSize, 0.5 * L_hr);
+    (5) comoving density < 0.01 * rho_b,mean (strictly sub-IGM vacuum wisps);
+    (6) with SINK_PARTICLES, physical distance > 1000 kpc from the most massive sink > 1e5 Msun.
+    Clipped cells have Mass zeroed for deletion by rearrange_particle_sequence() immediately after, and every clip
+    event is loudly announced on rank 0 (with a CRITICAL warning if >= 1000 cells or > 1% of gas is clipped). */
+static void clip_zoom_escaped_gas(void)
+{
+    if(!All.ComovingIntegrationOn || !(All.BoxSize > 0.0) || !(All.OmegaBaryon > 0.0) || !(All.Hubble_H0_CodeUnits > 0.0)) {return;}
+    if(!(All.Time > (1.0 / 6.0))) {return;} /* z < 5 only */
+
+    double hr_center[3], hr_half[3], L_hr = 0.0;
+#if ((PM_PLACEHIGHRESREGION) & 1)
+    /* Gas is in the high-res PM mask (e.g. FIRE-2), so All.Xmintot[1] can be stretched by escaped gas itself.
+       Anchor the high-res cube to the non-gas high-res types (typically high-res DM) if present. */
+    double loc_min[3] = {1.e36, 1.e36, 1.e36}, loc_max[3] = {-1.e36, -1.e36, -1.e36};
+    long long loc_nhr = 0, tot_nhr = 0;
+    const int non_gas_hr_mask = ((PM_PLACEHIGHRESREGION) & ~1);
+    if(non_gas_hr_mask != 0)
+    {
+        for(int ip = 0; ip < NumPart; ip++)
+        {
+            if(P[ip].Mass <= 0 || !((1 << P[ip].Type) & non_gas_hr_mask)) {continue;}
+            loc_nhr++;
+            for(int k = 0; k < 3; k++)
+            {
+                if(P[ip].Pos[k] < loc_min[k]) {loc_min[k] = P[ip].Pos[k];}
+                if(P[ip].Pos[k] > loc_max[k]) {loc_max[k] = P[ip].Pos[k];}
+            }
+        }
+    }
+    MPI_Allreduce(&loc_nhr, &tot_nhr, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(tot_nhr > 0)
+    {
+        double gmin[3], gmax[3];
+        MPI_Allreduce(loc_min, gmin, 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(loc_max, gmax, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        for(int k = 0; k < 3; k++)
+        {
+            const double span = 1.1 * (gmax[k] - gmin[k]);
+            if(!(span > 0.0) || !isfinite(span)) {return;}
+            hr_center[k] = 0.5 * (gmin[k] + gmax[k]);
+            hr_half[k]   = 0.5 * span;
+            if(span > L_hr) {L_hr = span;}
+        }
+    }
+    else
+#endif
+    {
+        for(int k = 0; k < 3; k++)
+        {
+            const double span = All.Xmaxtot[1][k] - All.Xmintot[1][k];
+            if(!(span > 0.0) || !isfinite(span)) {return;}
+            hr_center[k] = 0.5 * (All.Xmintot[1][k] + All.Xmaxtot[1][k]);
+            hr_half[k]   = 0.5 * span;
+            if(span > L_hr) {L_hr = span;}
+        }
+    }
+
+    /* Require a genuine zoom-in sub-volume (< 55% of periodic box) so uniform boxes never trigger */
+    if(!(L_hr > 0.0 && L_hr < 0.55 * All.BoxSize)) {return;}
+
+    const double d_out_min = DMAX(0.025 * All.BoxSize, 0.5 * L_hr);
+    const double d_out_min2 = d_out_min * d_out_min;
+    const double rho_b_mean = All.OmegaBaryon * (3.0 * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits) / (8.0 * M_PI * All.G);
+    const double rho_clip_max = 0.01 * rho_b_mean;
+    if(!(rho_clip_max > 0.0)) {return;}
+
+    /* O(N_active_gas) local candidate scan over active timebins (zero cost when nothing has escaped). */
+    std::vector<int> clip_cands;
+    std::vector<double> clip_dout;
+    for(int bin = 0; bin < TIMEBINS; bin++)
+    {
+        if(!TimeBinActive[bin]) {continue;}
+        for(int ip = FirstInTimeBin[bin]; ip >= 0; ip = NextInTimeBin[ip])
+        {
+            if(P[ip].Type != 0 || !(P[ip].Mass > 0)) {continue;}
+            if(!(CellP[ip].Density > 0 && CellP[ip].Density < rho_clip_max)) {continue;}
+            Vec3<double> dp = {P[ip].Pos[0] - hr_center[0], P[ip].Pos[1] - hr_center[1], P[ip].Pos[2] - hr_center[2]};
+            nearest_xyz(dp);
+            const double ox = DMAX(0.0, fabs(dp[0]) - hr_half[0]);
+            const double oy = DMAX(0.0, fabs(dp[1]) - hr_half[1]);
+            const double oz = DMAX(0.0, fabs(dp[2]) - hr_half[2]);
+            const double d2 = ox * ox + oy * oy + oz * oz;
+            if(d2 > d_out_min2)
+            {
+                clip_cands.push_back(ip);
+                clip_dout.push_back(sqrt(d2));
+            }
+        }
+    }
+
+    long long local_nc = (long long) clip_cands.size(), global_nc = 0;
+    MPI_Allreduce(&local_nc, &global_nc, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(global_nc == 0) {return;}
+
+#ifdef SINK_PARTICLES
+    /* Belt-and-suspenders check: never clip within 1000 kpc physical of the most massive BH > 1e5 Msun. */
+    int has_bh_guard = 0;
+    double bh_center[3] = {0.0, 0.0, 0.0};
+    const double bh_guard_r_code = 1000.0 / (All.cf_atime * UNIT_LENGTH_IN_KPC);
+    const double bh_guard_r2 = bh_guard_r_code * bh_guard_r_code;
+    {
+        struct {double mass; int task;} loc_bh = {1.e5 / UNIT_MASS_IN_SOLAR, -1}, glob_bh;
+        for(int ip = 0; ip < NumPart; ip++)
+        {
+            if(P[ip].Type != 5 || !(P[ip].Mass > 0) || !(P[ip].Sink_Mass > loc_bh.mass)) {continue;}
+            loc_bh.mass = P[ip].Sink_Mass; loc_bh.task = ThisTask;
+            for(int k = 0; k < 3; k++) {bh_center[k] = P[ip].Pos[k];}
+        }
+        if(loc_bh.task < 0) {loc_bh.mass = -1.0; loc_bh.task = ThisTask;}
+        MPI_Allreduce(&loc_bh, &glob_bh, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+        MPI_Bcast(bh_center, 3, MPI_DOUBLE, glob_bh.task, MPI_COMM_WORLD);
+        has_bh_guard = (glob_bh.mass > 0.0);
+    }
+#endif
+
+    long long loc_clipped = 0;
+    double loc_mass = 0.0, loc_dout_min = MAX_REAL_NUMBER, loc_dout_max = 0.0;
+    double loc_rho_rat_max = 0.0, loc_v_max = 0.0, loc_u_max = 0.0;
+    unsigned long long far_id = 0;
+    double far_pos[3] = {0.0, 0.0, 0.0};
+
+    for(size_t ic = 0; ic < clip_cands.size(); ic++)
+    {
+        const int ip = clip_cands[ic];
+        const double dout = clip_dout[ic];
+#ifdef SINK_PARTICLES
+        if(has_bh_guard)
+        {
+            Vec3<double> dbh = {P[ip].Pos[0] - bh_center[0], P[ip].Pos[1] - bh_center[1], P[ip].Pos[2] - bh_center[2]};
+            nearest_xyz(dbh);
+            if(dbh.norm_sq() <= bh_guard_r2) {continue;}
+        }
+#endif
+        const double vphys = P[ip].Vel.norm() / All.cf_atime;
+        const double rrat  = CellP[ip].Density / rho_b_mean;
+        const double uval  = CellP[ip].InternalEnergy;
+        loc_clipped++;
+        loc_mass += P[ip].Mass;
+        if(dout < loc_dout_min) {loc_dout_min = dout;}
+        if(dout > loc_dout_max)
+        {
+            loc_dout_max = dout;
+            far_id = (unsigned long long) P[ip].ID;
+            for(int k = 0; k < 3; k++) {far_pos[k] = P[ip].Pos[k];}
+        }
+        if(rrat > loc_rho_rat_max) {loc_rho_rat_max = rrat;}
+        if(vphys > loc_v_max)      {loc_v_max = vphys;}
+        if(uval > loc_u_max)       {loc_u_max = uval;}
+
+        /* Zero mass so rearrange_particle_sequence() immediately deletes the cell cleanly. */
+        P[ip].Mass = 0;
+        CellP[ip].Mass = 0;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        CellP[ip].MassTrue = 0;
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        cbe_on_gas_cell_destroy(ip);
+#endif
+    }
+
+    if(loc_clipped > 0)
+    {
+        host_walk_shadow_invalidate();
+        gpu_particles_arena_invalidate();
+    }
+
+    long long glob_clipped = 0;
+    MPI_Allreduce(&loc_clipped, &glob_clipped, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_clipped == 0) {return;}
+
+    double glob_mass = 0.0, glob_dout_min = 0.0;
+    double loc_maxs[4] = {loc_dout_max, loc_rho_rat_max, loc_v_max, loc_u_max}, glob_maxs[4] = {0, 0, 0, 0};
+    MPI_Allreduce(&loc_mass, &glob_mass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_dout_min, &glob_dout_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_maxs, glob_maxs, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    struct {double val; int rank;} loc_far = {loc_dout_max, ThisTask}, glob_far;
+    MPI_Allreduce(&loc_far, &glob_far, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+    MPI_Bcast(&far_id, 1, MPI_UNSIGNED_LONG_LONG, glob_far.rank, MPI_COMM_WORLD);
+    MPI_Bcast(far_pos, 3, MPI_DOUBLE, glob_far.rank, MPI_COMM_WORLD);
+
+    if(ThisTask == 0)
+    {
+        const double z_cur = (All.Time > 0.0) ? (1.0 / All.Time - 1.0) : 0.0;
+        const double pct_gas = (All.TotN_gas > 0) ? (100.0 * (double) glob_clipped / (double) All.TotN_gas) : 0.0;
+        printf("WARNING [MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS] a=%.6f (z=%.3f): clipped %lld gas cell(s) (M=%.4e Msun, %.5f%% of TotN_gas) "
+               "FAR outside high-res PM region (L_hr=%.2f / Box=%.2f, d_out=[%.2f, %.2f] > %.2f, max rho/rho_b=%.3e, "
+               "max |v|=%.1f km/s, max u=%.3e; farthest ID=%llu at pos=(%.2f, %.2f, %.2f)). "
+               "Escaped gas can indicate an unphysical blowout or runaway feedback; inspect this run if counts or velocities are large!\n",
+               All.Time, z_cur, glob_clipped, glob_mass * UNIT_MASS_IN_SOLAR, pct_gas,
+               L_hr, All.BoxSize, glob_dout_min, glob_maxs[0], d_out_min, glob_maxs[1],
+               glob_maxs[2] * (UNIT_VEL_IN_CGS / 1.e5), glob_maxs[3], far_id, far_pos[0], far_pos[1], far_pos[2]);
+        if(glob_clipped >= 1000 || pct_gas > 1.0)
+        {
+            printf("CRITICAL [MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS]: large escaped-gas clip (%lld cells, %.4f%% of TotN_gas) "
+                   "-- likely symptom of a serious physical/numerical blowout!\n", glob_clipped, pct_gas);
+        }
+        fflush(stdout);
+    }
+}
+#endif
+
+
 void merge_and_split_particles(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("merge_and_split_particles")) {return;}
+#if MERGE_SPLIT_CLIP_ZOOM_ESCAPED_GAS_ACTIVE
+    clip_zoom_escaped_gas();
+#endif
+#if defined(MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION) && defined(FIRE_BHS)
+    set_max_resolution_region();
+#endif
     struct flags_merg_split {
         int flag; // 0 for nothing, -1 for clipping, 1 for merging, 2 for splitting, and 3 marked as merged
         int target_index;
@@ -373,17 +637,7 @@ void merge_and_split_particles(void)
     long long MPI_n_particles_merged,MPI_n_particles_split,MPI_n_particles_gas_split;   /* summed over ranks */
     (void)dummy; (void)numngb_inbox; (void)startnode; (void)n; /* may go unused on modern path */
     Gas_split=0; n_particles_merged=0; n_particles_split=0; n_particles_gas_split=0; MPI_n_particles_merged=0; MPI_n_particles_split=0; MPI_n_particles_gas_split=0;
-    Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
-
-    // TO: need initialization
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (i = 0; i < NumPart; i++) {
-      Ptmp[i].flag = 0;
-      Ptmp[i].target_index = -1;
-      Ptmp[i].target_share = -1;
-    }
+    Ptmp = NULL;
 
     /* Indices flagged for a merge or a split, appended in the order the candidate
      * loop below visits them. The apply loop walks this instead of every local
@@ -425,12 +679,22 @@ void merge_and_split_particles(void)
         /* A star can only merge with a partner inside STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS times the larger of the
            two softenings, so a star's candidates need be searched no further than that times the largest star softening
            anywhere: the pairs found and the partner chosen are the same as with the full kernel, the list far shorter in a
-           dense cluster, where the kernel spans thousands of stars. */
+           dense cluster, where the kernel spans thousands of stars.
+           Run unconditionally across ranks before any per-rank zero-candidate shortcut so the collective MPI_Allreduce matches. */
         double star_merger_search_radius = 0;
-        for(int ip = 0; ip < NumPart; ip++) {if(P[ip].Type == 4) {double eps = ForceSoftening_KernelRadius(ip); if(eps > star_merger_search_radius) {star_merger_search_radius = eps;}}}
+        if(!gizmo_gpu_merge_split_max_star_softening(&star_merger_search_radius)) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max:star_merger_search_radius) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
+            for(int ip = 0; ip < NumPart; ip++) {if(P[ip].Type == 4) {double eps = ForceSoftening_KernelRadius(ip); if(eps > star_merger_search_radius) {star_merger_search_radius = eps;}}}
+        }
         MPI_Allreduce(MPI_IN_PLACE, &star_merger_search_radius, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         star_merger_search_radius *= STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS * (1. + 1.e-6);   /* slack: the pair test, not the search, decides the boundary */
 #endif
+
+        int gpu_has_cand = 1;
+        const int skip_host_scan = (NumPart <= 0) || (gizmo_gpu_merge_split_has_any_candidate(&gpu_has_cand) && gpu_has_cand == 0);
+        if(!skip_host_scan) {
 #ifdef _OPENMP
         int ms_nthreads = omp_get_max_threads();
 #else
@@ -509,8 +773,20 @@ void merge_and_split_particles(void)
             ms_src_radii.insert(ms_src_radii.end(), ms_rad_thread[t].begin(), ms_rad_thread[t].end());
             ms_src_kind.insert(ms_src_kind.end(), ms_kind_thread[t].begin(), ms_kind_thread[t].end());
         }
+        } /* !skip_host_scan */
 
         int num_src = (int)ms_src_idx.size();
+        if (num_src > 0) {
+            Ptmp = (struct flags_merg_split *) mymalloc("Ptmp", NumPart * sizeof(struct flags_merg_split));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (i = 0; i < NumPart; i++) {
+                Ptmp[i].flag = 0;
+                Ptmp[i].target_index = -1;
+                Ptmp[i].target_share = -1;
+            }
+        }
         ms_flagged.reserve((size_t)num_src);
         ms_split_nearest_distance.reserve((size_t)num_src);
         gpu_neighbor_list_t gnl = {};
@@ -637,11 +913,13 @@ void merge_and_split_particles(void)
                         }
                     }
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+                    /* Escape clause for a donor trapped at tiny timestep (dti < dt0); do not trigger on dtj < dt0,
+                       which would let a healthy supersonic wind donor bypass kinematic checks beside a fine-bin target. */
                     if (P[i].Type==0 && P[j].Type==0) {
                         if ((P[j].Mass >= P[i].Mass) && (P[i].Mass+P[j].Mass < All.MaxMassForParticleSplit)) {
-                            double dti = get_particle_timestep_in_physical(i, P), dtj=get_particle_timestep_in_physical(j, P);
+                            double dti = get_particle_timestep_in_physical(i, P);
                             double dt0 = 1.e-7;
-                            if (dti<dt0 || dtj<dt0) {do_allow_merger = 1;}
+                            if (dti < dt0) {do_allow_merger = 1;}
                         }}
 #endif
                     if (P[j].ID==All.SpawnedWindCellID && P[j].Type==0) {m_eff *= 1.0e10;}
@@ -696,6 +974,9 @@ void merge_and_split_particles(void)
                         if (gr_pair_crosses_excised_hole(P[i].Pos, P[i].KernelRadius, dp_ij, P[j].KernelRadius)) {do_allow_merger = 0;}
                     }
 #endif
+#ifdef MERGE_SPLIT_ENFORCE_MAX_SPATIAL_RESOLUTION
+                    if (do_allow_merger && mass_exceeds_spatial_resolution_limit(j, P[i].Mass+P[j].Mass, 2.)) {do_allow_merger = 0;} /* the merged cell would be split again */
+#endif
                     if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
 #ifdef GALSF_RESOLVEDISM_RECORDS
                     if ((j>=0) && (P[j].Type==4) && (P[j].StarIdx>0)) {do_allow_merger=0;} /* nor the target of a merger */
@@ -722,6 +1003,20 @@ void merge_and_split_particles(void)
                             double vol_est = ((double)P[i].Mass + (double)P[j].Mass) / rho_j;
 #else
                             double vol_est = vol_j; /* MFM/MFV/GR geometric volume (w=0 screen) */
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+                            const double v_ei = (double)CellP[i].Volume_ExplicitInt, v_ej = (double)CellP[j].Volume_ExplicitInt;
+                            if ((v_ei > 0. && !isfinite(v_ei)) || (v_ej > 0. && !isfinite(v_ej))) {
+                                do_allow_merger = 0;
+                            }
+#if (NUMDIMS > 1)
+                            else {
+                                const double v_swept = ((v_ei > 0.) ? v_ei : vol_i) + ((v_ej > 0.) ? v_ej : vol_j);
+                                /* density_loop clamps swept volume to <= 6 * Volume_0 (pre-merge kernel volume stored in Volume_Target). */
+                                const double v0_j = (CellP[j].Volume_Target > 0. && isfinite((double)CellP[j].Volume_Target)) ? (double)CellP[j].Volume_Target : vol_j;
+                                vol_est = DMIN(v_swept, 6.0 * v0_j);
+                            }
+#endif
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
                             const double r_ei = (double)CellP[i].Density_ExplicitInt, r_ej = (double)CellP[j].Density_ExplicitInt;
@@ -897,7 +1192,8 @@ void merge_and_split_particles(void)
         host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
                                                 NumPart + n_particles_split);
     }
-    myfree(Ptmp);
+    if(Ptmp) {myfree(Ptmp);}
+    gizmo_exit_bad_stop_if_requested("merge_and_split:boxwrap");
     
     {
         long long local[3] = {n_particles_merged, n_particles_split, n_particles_gas_split}, total[3];
@@ -1002,12 +1298,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     for (abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++) {ChimesGasVars[j].abundances[abunIndex] = ChimesGasVars[i].abundances[abunIndex];}
 #endif
 
-    // need to assign new particle a unique ID:
-    // new method: preserve the original "ID" field, but assign a unique -child- ID: this is unique up to ~32 *GENERATIONS* of repeated splitting!
-    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); // particle 'i' retains its child number; this ensures uniqueness
-    P[i].ID_generation = P[i].ID_generation + 1;
-    if(P[i].ID_generation > 30) {P[i].ID_generation=0;} // roll over at 32 generations (unlikely to ever reach this)
-    P[j].ID_generation = P[i].ID_generation; // ok, all set!
+    // need to assign new particle a unique ID: preserve the original "ID" field, but assign a unique -child- ID (particle 'i' retains its child number)
+#ifdef GALSF /* star-forming builds: unique within the ID however many children (assign_child_identity) */
+    assign_child_identity(i, (int)j);
+#else /* trunk's rule: unique up to ~32 *GENERATIONS* of repeated splitting */
+    P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation=0;} P[j].ID_generation = P[i].ID_generation;
+#endif
 
     /* assign masses to both particles (so they sum correctly), but first record some numbers in case we need them below */
     double mass_before_split = 0, density_before_split = 0, volume_before_split = 0; mass_before_split = P[i].Mass; // save for use below
@@ -1149,6 +1445,23 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].DtMomentum = CellP[i].DtMomentum * mass_of_new_particle; CellP[i].DtMomentum -= CellP[j].DtMomentum;
         CellP[j].DtEnergy = mass_of_new_particle * CellP[i].DtEnergy; CellP[i].DtEnergy -= CellP[j].DtEnergy;
         CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume; /* the volumes are partitioned as the mass */
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        CellP[j].Volume_ExplicitInt = mass_of_new_particle * CellP[i].Volume_ExplicitInt; CellP[i].Volume_ExplicitInt -= CellP[j].Volume_ExplicitInt;
+        CellP[j].Volume_Pred = mass_of_new_particle * CellP[i].Volume_Pred; CellP[i].Volume_Pred -= CellP[j].Volume_Pred;
+        CellP[j].Volume_Target = mass_of_new_particle * CellP[i].Volume_Target; CellP[i].Volume_Target -= CellP[j].Volume_Target;
+        CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume;
+        CellP[j].dVolume = mass_of_new_particle * CellP[i].dVolume; CellP[i].dVolume -= CellP[j].dVolume;
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+        CellP[j].FaceClosurePhi[0] = CellP[j].FaceClosurePhi[1] = CellP[j].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+        for(int ka = 0; ka < 3; ka++) for(int kb = 0; kb < 3; kb++) {
+            CellP[i].FaceClosureLambda[ka][kb] = 0;
+            CellP[j].FaceClosureLambda[ka][kb] = 0;
+        }
+#endif
 #endif
 #if defined(SINK_THERMALFEEDBACK)
         CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy; CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy; /* pending energy (not specific): partition with the mass */
@@ -1566,6 +1879,9 @@ int merge_particles_ij(int i, int j, double target_share)
     CellP[j].HeIII = wt_j*CellP[j].HeIII + wt_i*CellP[i].HeIII;
 #endif
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    for(k = 0; k < SGCHEM_NUM_TRACKED_SPECIES; k++) {CellP[j].TracAbund[k] = wt_j*CellP[j].TracAbund[k] + wt_i*CellP[i].TracAbund[k];} /* per hydrogen nucleus, the same share of every cell's mass */
+#endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY > 0)
     /* grackle's species are fractions of the total mass, so they mix by mass */
     CellP[j].grHI = wt_j*CellP[j].grHI + wt_i*CellP[i].grHI; CellP[j].grHII = wt_j*CellP[j].grHII + wt_i*CellP[i].grHII; CellP[j].grHM = wt_j*CellP[j].grHM + wt_i*CellP[i].grHM;
@@ -1586,6 +1902,10 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].MolecularMassFraction_perNeutralH = (f_neutral > 0) ? DMIN(1, f_H2 / f_neutral) : 0;
         CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
     }
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+    CellP[j].SingleStarSFCooldown = DMAX(CellP[j].SingleStarSFCooldown, CellP[i].SingleStarSFCooldown); /* the longer remaining cool-down: no cell escapes its cool-down by merging */
+    CellP[j].SingleStarSpawnBlock = (CellP[i].SingleStarSpawnBlock || CellP[j].SingleStarSpawnBlock) ? 1 : 0; /* the merged cell's cool-down starts at its next star-formation step if either part's does */
 #endif
     Vec3<double> p_old_i = P[i].Vel * P[i].Mass;
     Vec3<double> p_old_j = P[j].Vel * P[j].Mass;
@@ -1726,6 +2046,36 @@ int merge_particles_ij(int i, int j, double target_share)
         double rho_explicit_i = CellP[i].Density_ExplicitInt, rho_explicit_j = CellP[j].Density_ExplicitInt;
         if(rho_explicit_i > 0 && rho_explicit_j > 0) {CellP[j].Density = CellP[j].Density_ExplicitInt = (mass_before_merger_i + mass_before_merger_j) / (mass_before_merger_i/rho_explicit_i + mass_before_merger_j/rho_explicit_j);}
     }
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    {   /* extensive swept volumes and pending increments add on merge, preserving total volume and merged density */
+        const double vi_exp = (CellP[i].Volume_ExplicitInt > 0) ? (double)CellP[i].Volume_ExplicitInt : volume_before_merger_i;
+        const double vj_exp = (CellP[j].Volume_ExplicitInt > 0) ? (double)CellP[j].Volume_ExplicitInt : volume_before_merger_j;
+        const double vtot_exp = vi_exp + vj_exp;
+        CellP[j].Volume_ExplicitInt = vtot_exp;
+        CellP[j].Volume_Pred = vtot_exp;
+        CellP[j].Volume_Target = ((CellP[i].Volume_Target > 0) ? (double)CellP[i].Volume_Target : volume_before_merger_i)
+                               + ((CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : volume_before_merger_j);
+        if(!i_rates_already_applied) {CellP[j].DtVolume += CellP[i].DtVolume;} /* rate: see i_rates_already_applied */
+        CellP[j].dVolume += CellP[i].dVolume;
+        CellP[i].Volume_ExplicitInt = 0;
+        CellP[i].Volume_Pred = 0;
+        CellP[i].Volume_Target = 0;
+        CellP[i].DtVolume = 0;
+        CellP[i].dVolume = 0;
+        if(vtot_exp > 0) {CellP[j].Density = (mass_before_merger_i + mass_before_merger_j) / vtot_exp;}
+    }
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    /* merged cell's face topology changed: clear closure potentials until next closure projection */
+    CellP[j].FaceClosurePhi[0] = CellP[j].FaceClosurePhi[1] = CellP[j].FaceClosurePhi[2] = 0;
+    CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    for(int ka = 0; ka < 3; ka++) for(int kb = 0; kb < 3; kb++) {
+        CellP[j].FaceClosureLambda[ka][kb] = 0;
+        CellP[i].FaceClosureLambda[ka][kb] = 0;
+    }
+#endif
 #endif
 
     // below, we need to take care of additional physics //
@@ -3074,5 +3424,29 @@ int check_if_sufficient_mergesplit_time_has_passed(int i)
     if(All.ComovingIntegrationOn) {if(dtime_code < 1.e-8) {return 0;}} // also enforce an absolute time limit (don't use for nuclear zooms since absolute timesteps can become arbitrarily short
 #endif
     return 1; // otherwise, if no check so far to reject, allow this merge/split
+}
+#endif
+
+#ifdef GALSF /* star-forming builds only */
+/* P[j], a copy of P[i], gets a child number unique within the ID (gizmo_assign_child_identity). Cells stamped by the sink wind
+   spawn carry the sink's ID in ID_generation and keep the old rule. Numbers taken from the top-bit range are counted. */
+static long long ChildIdsTopBit = 0;
+void assign_child_identity(int i, int j)
+{
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1)
+    {
+        P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation));
+        P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation = 0;}
+        P[j].ID_generation = P[i].ID_generation; return;
+    }
+#endif
+    const int state = gizmo_assign_child_identity(P[i], P[j]);
+    if(state == 1) {ChildIdsTopBit++;}
+    if(state == 2) {printf("Task %d: ID %llu child %llu has made 2^24 children past bit 31: no child number left\n", ThisTask, (unsigned long long) P[i].ID, (unsigned long long) P[i].ID_child_number); endrun(8889);}
+}
+void report_child_identity_top_bit(void)
+{
+    if(ChildIdsTopBit) {printf("Task %d: %lld child numbers taken from the top-bit range (no coded number left in the parent's range)\n", ThisTask, ChildIdsTopBit); ChildIdsTopBit = 0;}
 }
 #endif

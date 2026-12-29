@@ -42,6 +42,7 @@
  * device-callable inside __host__ __device__ inlining contexts (avoids silent
  * #20011-D physics error on the device pass). */
 KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
+KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Forward declaration for return_dust_to_metals_ratio_vs_solar (defined below
  * in this header at line ~298). Needed because Get_Gas_Molecular_Mass_Fraction
@@ -261,7 +262,7 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
 /* return helium -number- fraction, not mass fraction */
 KOKKOS_INLINE_FUNCTION double yhelium(int target, struct particle_data *pp)
 {
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* the builds that carry a helium slot */
     if(target >= 0) {double ytmp=DMIN(0.5,pp[target].Metallicity[1]); return 0.25*ytmp/(1.-ytmp);} else {return ((1.-HYDROGEN_MASSFRAC)/(4.*HYDROGEN_MASSFRAC));}
 #else
     return ((1.-HYDROGEN_MASSFRAC)/(4.*HYDROGEN_MASSFRAC)); // assume uniform H-He gas
@@ -297,19 +298,22 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, d
  * ======================================================================== */
 
 KOKKOS_INLINE_FUNCTION
-double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+double return_dust_to_metals_ratio_vs_solar_impl(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
     if(i<0 || pp[i].Type!=0) {return 1;}
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    (void)write_dust_temp;
     double kappa_interp_geo_cgs = cell[i].InterpolatedGeometricDustCrossSection / UNIT_SURFDEN_IN_CGS;
     double kappa_solar_geo_cgs = 3300.;
     double Z_scaled = pp[i].Metallicity[0]/All.SolarAbundances[0];
     return (kappa_interp_geo_cgs / kappa_solar_geo_cgs) / (Z_scaled);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)write_dust_temp;
     if(pp[i].Metallicity[0]>0) {return (cell[i].ISMDustChem_Dust_Metal[0]/pp[i].Metallicity[0])/0.5;} else {return 0;}
 #endif
 #if defined(RT_INFRARED)
+    (void)write_dust_temp;
     double T_evap = 1500.;
     double T_dust = T_dust_manual_override; if(T_dust == 0) {T_dust = cell[i].Dust_Temperature;}
     double Tdust_Tsub = T_dust / T_evap;
@@ -317,10 +321,28 @@ double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override
     return DMAX(fdust, 1.e-25);
 #endif
 #if defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    double Tdust = T_dust_manual_override; if(Tdust == 0) {Tdust = get_equilibrium_dust_temperature_estimate(i,0,0, pp, cell);}
+    double Tdust = T_dust_manual_override;
+    if(Tdust == 0) {
+        Tdust = write_dust_temp
+            ? get_equilibrium_dust_temperature_estimate(i, 0, 0, pp, cell)
+            : get_equilibrium_dust_temperature_estimate_readonly(i, 0, 0, pp, cell);
+    }
     if(Tdust >= 2000.) {return 1.e-4;} else {return exp(-pow(Tdust/1000.,3));}
 #endif
+    (void)write_dust_temp;
     return 1;
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar_readonly(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, false);
 }
 
 
@@ -1535,6 +1557,79 @@ static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
                                                  grad_v[0][0] * grad_v[2][2])));
         double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
         shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        td_diff = turb_prefactor * shear_factor;
+    }
+    if(td_diff_out != NULL) { *td_diff_out = td_diff; }
+    const double td_diff_stored = (double)(MyFloat)td_diff;
+#ifdef TURB_DIFF_ENERGY
+    if(kappa_cond_inout != NULL) {
+#if !defined(CONDUCTION_SPITZER)
+        *kappa_cond_inout = 0.0;
+#endif
+        *kappa_cond_inout += All.ConductionCoeff * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    if(eta_visc_inout != NULL && zeta_visc_inout != NULL) {
+#if !defined(VISCOSITY_BRAGINSKII)
+        *eta_visc_inout = 0.0;
+        *zeta_visc_inout = 0.0;
+#endif
+        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff_stored * density * All.cf_a3inv;
+        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+    (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
+}
+#endif
+
+#if defined(TURB_DIFFUSION) && defined(TURB_DIFF_DYNAMIC)
+static KOKKOS_INLINE_FUNCTION void compute_turb_diff_dynamic_coeffs_impl(
+    double density, double particle_size, const Vec3<double>& vel_pred, const Vec3<double>& vel_bar,
+    const Mat3<MyDouble>& grad_v,
+    Mat3<MyDouble>& vel_shear_bar_inout, Vec3<MyDouble>& vel_hat_inout,
+    MyDouble *mag_shear_out, MyDouble *mag_shear_bar_inout,
+    double *td_diff_out, double *kappa_cond_inout, double *eta_visc_inout, double *zeta_visc_inout)
+{
+    double td_diff = 0.0;
+    const double h_turb = particle_size * All.cf_atime;
+    if(h_turb > 0) {
+        const double C_Smagorinsky_Lilly = 0.15;
+        double turb_prefactor = 0.25 * All.TurbDiffusion_Coefficient * C_Smagorinsky_Lilly * C_Smagorinsky_Lilly * sqrt(2.0);
+        turb_prefactor *= h_turb * h_turb;
+        double shear_factor = sqrt((1. / 2.) * ((grad_v[1][0] + grad_v[0][1]) * (grad_v[1][0] + grad_v[0][1]) +
+                                                (grad_v[2][0] + grad_v[0][2]) * (grad_v[2][0] + grad_v[0][2]) +
+                                                (grad_v[2][1] + grad_v[1][2]) * (grad_v[2][1] + grad_v[1][2])) +
+                                   (2. / 3.) * ((grad_v[0][0] * grad_v[0][0] +
+                                                 grad_v[1][1] * grad_v[1][1] +
+                                                 grad_v[2][2] * grad_v[2][2]) -
+                                                (grad_v[1][1] * grad_v[2][2] +
+                                                 grad_v[0][0] * grad_v[1][1] +
+                                                 grad_v[0][0] * grad_v[2][2])));
+        double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
+        shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        double trace = 0.0;
+        shearfac_max = 0.5 * sqrt(vel_bar[0] * vel_bar[0] + vel_bar[1] * vel_bar[1] + vel_bar[2] * vel_bar[2]) * All.cf_atime / h_turb;
+        for(int u = 0; u < 3; u++) {
+            for(int v = 0; v < 3; v++) {
+                if(vel_shear_bar_inout[u][v] < 0) { vel_shear_bar_inout[u][v] = DMAX((double)vel_shear_bar_inout[u][v], -shearfac_max); }
+                else                              { vel_shear_bar_inout[u][v] = DMIN((double)vel_shear_bar_inout[u][v],  shearfac_max); }
+                if(u == v) { trace += vel_shear_bar_inout[u][u]; }
+            }
+        }
+        if(trace != 0 && NUMDIMS > 1) {
+            for(int u = 0; u < NUMDIMS; u++) { vel_shear_bar_inout[u][u] -= (1.0 / NUMDIMS) * trace; }
+        }
+        double mag_bar = (double)(*mag_shear_bar_inout);
+        for(int u = 0; u < 3; u++) {
+            vel_hat_inout[u] *= All.TurbDynamicDiffSmoothing;
+            for(int v = 0; v < 3; v++) {
+                mag_bar += (double)vel_shear_bar_inout[u][v] * (double)vel_shear_bar_inout[u][v];
+            }
+        }
+        *mag_shear_out       = sqrt(2.0) * shear_factor / All.cf_a2inv;
+        *mag_shear_bar_inout = DMIN(sqrt(2.0 * mag_bar), shearfac_max);
+        turb_prefactor /= 0.25;
         td_diff = turb_prefactor * shear_factor;
     }
     if(td_diff_out != NULL) { *td_diff_out = td_diff; }

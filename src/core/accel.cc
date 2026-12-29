@@ -47,6 +47,9 @@ void compute_grav_accelerations(void)
 #endif
 
   {
+#ifdef KETJU_REGULARIZATION
+    ketju_refresh_partner_copies(); /* the copies of the members on other tasks, where the integration put them */
+#endif
     gravity_tree();		/* computes gravity accel. */
 
     /* For the first timestep, we redo it to allow usage of relative opening criterion for consistent accuracy.
@@ -58,6 +61,9 @@ void compute_grav_accelerations(void)
        run() asks for that build once the first step is complete. */
 #else
     if(All.TypeOfOpeningCriterion == 1 && All.Ti_Current == 0) {TreeReconstructFlag = 1; gravity_tree();}
+#endif
+#ifdef KETJU_REGULARIZATION
+    ketju_record_tree_mass();
 #endif
   }
 
@@ -71,6 +77,13 @@ void compute_hydro_densities_and_forces(void)
   if(All.TotN_gas > 0)
     {
         PRINT_STATUS("Start hydrodynamics computation...");
+#ifdef HYDRO_PSEUDOSPECTRAL
+        double t_bench_ps_start = my_second(); double child0_ps = CPU_ChildCharged;
+        gizmo_pseudospectral_hydro_forces();
+        cpu_charge(CPU_HYDCOMPUTE, cpu_minus_children(timediff(t_bench_ps_start, my_second()), child0_ps));
+        compute_additional_forces_for_all_particles();
+        PRINT_STATUS(" ..pseudospectral hydro computation done.");
+#else
         /* Hydro corridor entry: decide Mode A vs Mode B once for the whole
          * corridor span (density → cellcorrections → gradients → hydro_force),
          * so every consumer in the span dispatches coherently. */
@@ -97,7 +110,9 @@ void compute_hydro_densities_and_forces(void)
         cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
+        LEDGER_STEP("pre_local_feedback");
         compute_stellar_feedback();
+        LEDGER_STEP("post_local_feedback");
 #endif
 
         /* Hydro corridor begin: in Mode A (any rank count) imports the gas
@@ -143,6 +158,13 @@ void compute_hydro_densities_and_forces(void)
 
         double t_bench_grad_start = my_second(); double child0_grad = CPU_ChildCharged;
         hydro_gradient_calc(); /* calculates the gradients of hydrodynamical quantities  */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        if(gizmo_hydro_corridor_mg_step()) {
+            const double t_fc_solve = my_second();
+            face_closure_projection_calc();
+            cpu_charge_child(CPU_MISC, timediff(t_fc_solve, my_second()));
+        }
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
         if(gizmo_hydro_corridor_mg_step()) { /* decided once for the step by gizmo_hydro_corridor_decide_mode */
             const double t_mg_solve = my_second();
@@ -176,6 +198,7 @@ void compute_hydro_densities_and_forces(void)
         gizmo_hydro_corridor_end();
         compute_additional_forces_for_all_particles(); /* other accelerations that need to be computed are done here */
         PRINT_STATUS(" ..hydro force computation done.");
+#endif /* HYDRO_PSEUDOSPECTRAL */
 
     } else {
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
@@ -299,6 +322,10 @@ void compute_stellar_feedback(void)
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
     radiation_pressure_winds_consolidated(); /* local radiation pressure */
     gizmo_exit_bad_stop_if_requested("accel:after_local_rp"); cpu_charge(CPU_LOCALWIND, measure_time()); /* collect timings and reset clock for next timing */
+#endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+    stella_radiation_pressure(); /* radiation pressure on dust of single stars */
+    gizmo_exit_bad_stop_if_requested("accel:after_stella_radp"); cpu_charge(CPU_STELLA_RADPRESSURE, measure_time());
 #endif
     
     cpu_charge(CPU_MISC, measure_time());

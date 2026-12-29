@@ -209,7 +209,9 @@
 #endif
 
 
-#if !(defined(RT_HYDROGEN_GAS_ONLY) || (defined(CHIMES_HYDROGEN_ONLY) && !defined(METALS))) || defined(RT_CHEM_PHOTOION_HE)
+#if defined(SGCHEM_ACTS_ON_GAS) && !defined(SGCHEM_PRIMORDIAL_HELIUM)
+#define  HYDROGEN_MASSFRAC 0.7065 /*!< the chemistry's helium, 0.1 per hydrogen nucleus, and about solar metals */
+#elif !(defined(RT_HYDROGEN_GAS_ONLY) || (defined(CHIMES_HYDROGEN_ONLY) && !defined(METALS))) || defined(RT_CHEM_PHOTOION_HE)
 #define  HYDROGEN_MASSFRAC 0.76 /*!< mass fraction of hydrogen, relevant only for radiative cooling */
 #else
 #define  HYDROGEN_MASSFRAC 1.0  /*!< mass fraction of hydrogen, relevant only for radiative cooling */
@@ -224,6 +226,16 @@
 #else
 #define  CONDITION_NUMBER_DANGER  1.0e3 /*!< condition number above which we will not trust matrix-based gradients */
 #endif
+/* A newly spawned cell has no gradient matrix until its first density pass.
+ * Either side of a face can carry this marker to select the kernel gradient. */
+#define CONDITION_NUMBER_SPAWN_PENDING (2. * (1.e6 + CONDITION_NUMBER_DANGER))
+/* A cell whose neighbours all lie to one side of it has a well-conditioned second-moment matrix (a hemisphere gives a
+ * condition number of 1), so the gradient and face fallbacks cannot see it. When the stencil's one-sidedness
+ * |sum W dx| / sqrt(sum W * sum W |dx|^2) exceeds this value, the density pass stores the marker below in place of the
+ * condition number, selecting the kernel-gradient faces and (where enabled) kernel gradients, as for a spawned cell.
+ * Measured on a cosmological zoom: ordinary cells reach 0.78, the isolated cells outside the high-res region 0.93-0.99. */
+#define STENCIL_ONE_SIDEDNESS_MAX 0.9
+#define CONDITION_NUMBER_ONE_SIDED_STENCIL (2. * CONDITION_NUMBER_SPAWN_PENDING)
 #ifdef EOS_ELASTIC
 #define  CONDITION_NUMBER_FACE_BLEND_START  20.0 /*!< elastic solids: above this condition number (the larger of a pair) the meshless face starts to blend toward the kernel-gradient face */
 #define  CONDITION_NUMBER_FACE_BLEND_FULL   50.0 /*!< elastic solids: condition number at which that face is the kernel-gradient face alone */
@@ -399,7 +411,9 @@
 #define CPU_DRAGFORCE      29
 #define CPU_SNIIHEATING    30
 #define CPU_HIIHEATING     31
+#define CPU_PHOTOION_PER_DIRECTION CPU_HIIHEATING  /* its own bucket: the build refuses GALSF_FB_FIRE_RT_HIIHEATING beside it */
 #define CPU_LOCALWIND      32
+#define CPU_STELLA_RADPRESSURE CPU_LOCALWIND  /* its own bucket: GALSF_FB_FIRE_RT_LOCALRP is refused beside it */
 #define CPU_COOLSFRIMBAL   33
 #define CPU_AGSDENSCOMPUTE 34
 #define CPU_AGSDENSWAIT    35

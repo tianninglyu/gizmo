@@ -24,7 +24,7 @@
  *  to allow boundary conditions other than periodic and open, etc.)
  */
 
-void apply_long_range_kick(integertime tstart, integertime tend);
+void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
 void do_first_halfstep_kick(void)
 {
@@ -40,25 +40,28 @@ void do_first_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 0);
     }
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 0))
+    const double t_kick_adapt0 = my_second();
+    int kick_ran_gpu = 0;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    if(gpu_kicks_run(NULL, NumPart, 0)) {kick_ran_gpu = 1;}
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
+    if(gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0)) {kick_ran_gpu = 1;}
 #endif
+    if(!kick_ran_gpu)
     {
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    /* as currently written with some revisions to MFV methods, should only update on active timesteps */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    /* as currently written with some revisions to MFV/swept-volume methods, visit all gas to apply pairwise dMass/dVolume */
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */
@@ -77,6 +80,7 @@ void do_first_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick_ran_gpu, timediff(t_kick_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         int n = (int)ActiveParticleList.size();
@@ -98,12 +102,18 @@ void do_first_halfstep_kick(void)
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
+#ifdef KETJU_REGULARIZATION
+    ketju_run_integration(); /* the regions found in this step's search, from the velocities just kicked */
+#endif
     gpu_particles_arena_invalidate(); /* host Vel/Entropy kicked; arena stale */
 }
 
 void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
+#ifdef KETJU_REGULARIZATION
+    ketju_set_end_velocities(); /* members whose step ends: the end velocity of MSTAR replaces the chord velocity they drifted with */
+#endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
@@ -138,24 +148,27 @@ void do_second_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep + ti_step / 2;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 1);
     }
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 1))
+    const double t_kick2_adapt0 = my_second();
+    int kick2_ran_gpu = 0;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    if(gpu_kicks_run(NULL, NumPart, 1)) {kick2_ran_gpu = 1;}
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
+    if(gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1)) {kick2_ran_gpu = 1;}
 #endif
+    if(!kick2_ran_gpu)
     {
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */
@@ -175,6 +188,7 @@ void do_second_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick2_ran_gpu, timediff(t_kick2_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Resync predicted CBE state to conserved AFTER the gravity half-kick. The
      * CBE kick (above, before gravity) reset pred=conserved in the pre-gravity
@@ -276,11 +290,11 @@ void do_hermite_correction(void) // corrector step
 
 
 #ifdef PMGRID
-void apply_long_range_kick(integertime tstart, integertime tend)
+void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
-    if(gpu_pm_kick_run(NumPart, dt_gravkick)) {return;}
+    if(gpu_pm_kick_run(NumPart, dt_gravkick, mode)) {return;}
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
 #endif
@@ -310,6 +324,15 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             P[i].Vel += dvel;
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
             host_walk_shadow_update_particle(i);
+#endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+            /* On the opening PM half-kick (mode == 0), every gas cell's mesh velocity steps to the PM midpoint;
+               on the closing PM half-kick (mode == 1), inactive gas cells also step their mesh velocity across
+               the PM boundary, whereas active gas cells refresh ParticleVel from the closed P[i].Vel in
+               do_the_kick(..., mode=1) immediately below. */
+            if((P[i].Type == 0) && ((mode == 0) || !TimeBinActive[P[i].TimeBin])) {CellP[i].ParticleVel += dvel;}
+#else
+            (void)mode;
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
             if(P[i].Type == 4) {
@@ -348,7 +371,12 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 {
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
-    do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick);
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    unsigned long long *sv_counts = swept_volume_limiter_counts();
+#else
+    unsigned long long *sv_counts = NULL;
+#endif
+    do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick, sv_counts);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
     host_walk_shadow_update_particle(i);
 #endif

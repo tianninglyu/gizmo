@@ -758,7 +758,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
  * via its existing #undef KOKKOS_INLINE_FUNCTION re-include of rt_functions.h.
  * ======================================================================== */
 KOKKOS_INLINE_FUNCTION
-double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+double get_equilibrium_dust_temperature_estimate_impl(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
 #if defined(RT_INFRARED)
     if(i >= 0) {return cell[i].Dust_Temperature;} // this is pre-computed -- simply return it
@@ -824,10 +824,25 @@ double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_
     } else { // IR term is not vanishingly small. we will assume the IR radiation temperature is equal to the local Tdust. lacking any direct evolution of that field, this is a good proxy, and exact in the locally-IR-optically-thick limit. in the locally-IR-thin limit it slightly under-estimates Tdust, but usually in that limit the other terms dominate anyways, so this is pretty safe //
         double T0=2.92, q=pow(T0*e_IR,0.25), y=(T_cmb*e_CMB + T_hiegy*e_HiEgy)/(T0*e_IR*q); if(y<=1) {Tdust_eqm=T0*q*(0.8+sqrt(0.04+0.1*y));} else {double y5=pow(y,0.2), y5_3=y5*y5*y5, y5_4=y5_3*y5; Tdust_eqm=T0*q*(1.+15.*y5_4+sqrt(1.+30.*y5_4+25.*y5_4*y5_4))/(20.*y5_3);} // this gives an extremely accurate and exactly-joined solution to the full quintic equation assuming T_rad_IR=T_dust
     }
+    const double Tdust_clamped = DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
 #if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    cell[i].Dust_Temperature = DMAX(DMIN(Tdust_eqm , 2000.) , 1.);
+    if(write_dust_temp && i >= 0) {cell[i].Dust_Temperature = Tdust_clamped;}
+#else
+    (void)write_dust_temp;
 #endif
-    return DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
+    return Tdust_clamped;
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, false);
 }
 #endif /* COOLING */
 
@@ -2026,7 +2041,7 @@ static void cbe_rad_material_update(int i, double dt, int mode, struct particle_
 #endif
 /***********************************************************************************************************/
 static KOKKOS_INLINE_FUNCTION
-void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell, double *ir_kappa_out)
+void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell, double *ir_kappa_out, double *e_bar_out = NULL)
 {
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
     if(pp[i].Type==0) {
@@ -2168,6 +2183,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
             else if(kf == N_RT_FREQ_BINS-1) {kf = RT_FREQ_BIN_INFRARED;}
         }
 #endif
+        if(e_bar_out) {e_bar_out[kf] = 0.0;}
 #if defined(RT_EVOLVE_INTENSITIES)
 #ifdef RT_INFRARED
         double de_IR_reemit = 0; // IR re-emitted by dust over the angle loop below
@@ -2339,6 +2355,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
              photons absorbed in one band are re-radiated [or up/down-scattered] into another.
              this must be hard-coded to maintain conservation (as opposed to treated as a source term)
              -----------------------------------------------------------------------------------------------------*/
+            const double a0_uncapped = fabs(a0_abs);
             if(fabs(a0_abs)*dt_entr > 50.) {a0_abs *= 50./(fabs(a0_abs)*dt_entr);}
             double abs_0 = DMAX(0,fabs(a0_abs)*dt_entr); double slabfac = slab_averaging_function(abs_0); double e_abs_0=exp(-abs_0); if(abs_0>100.) {e_abs_0=0;}
             /* since we're taking exponentials and inverses of some large numbers here, need to be careful not to let floating point errors cause nan's */
@@ -2356,6 +2373,10 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
             double de_abs = e0 + total_de_dt * dt_entr - ef; // energy removed by absorption alone
             double de_emission_minus_absorption = (ef - DMAX(0, (e0 + dt_e_gamma_band * dt_entr * slabfac))); // total change, relative to what we would get with just advection (positive = net energy increase in the gas)
             if((dt_entr <= 0) || (de_abs <= 0)) {de_abs = 0;}
+            if(e_bar_out) {
+                const double eb_inc = (a0_uncapped > 0.0 && dt_entr > 0.0) ? (de_abs / (a0_uncapped * dt_entr)) : ef;
+                if(isfinite(eb_inc) && eb_inc >= 0.0) {e_bar_out[kf] += eb_inc;}
+            }
 #if !defined(RT_EVOLVE_INTENSITIES)
             double de_work_rad = 0; // radiation energy change from the work done by the radiation force below, kept apart from absorption and re-emission and applied in the final write
 #endif
@@ -2585,13 +2606,20 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #else
     (void)ir_kappa_out;
 #endif
+    (void)e_bar_out;
 #endif
 }
 
 KOKKOS_INLINE_FUNCTION
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, NULL);
+    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, NULL, NULL);
+}
+
+KOKKOS_INLINE_FUNCTION
+void rt_update_driftkick_ebar(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell, double *e_bar_out)
+{
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, NULL, e_bar_out);
 }
 
 #ifdef RT_INFRARED
@@ -2599,10 +2627,88 @@ KOKKOS_INLINE_FUNCTION
 double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell)
 {
     double ir_kappa = 0.0;
-    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa);
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa, NULL);
+    return ir_kappa;
+}
+
+KOKKOS_INLINE_FUNCTION
+double rt_update_driftkick_and_ir_kappa_ebar(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell, double *e_bar_out)
+{
+    double ir_kappa = 0.0;
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa, e_bar_out);
     return ir_kappa;
 }
 #endif
+
+/* ========================================================================
+ * rt_apply_radpressure_work_cell — SSOT per-cell radiation pressure force
+ * and radiation-gas PdV work terms (shared verbatim between
+ * hydro_toplevel.cc and rt_implicit_schur.cc; host external emitted by rt_utilities.cc).
+ * ======================================================================== */
+KOKKOS_INLINE_FUNCTION
+void rt_apply_radpressure_work_cell(int i, double dt_rt, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && !defined(RT_RADPRESSURE_IN_HYDRO) && !defined(CBE_INTEGRATOR_RADIATION)
+    Vec3<double> radacc = {}; int kfreq;
+    for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++)
+    {
+#ifdef HYDRO_MULTIFLUID_DM
+        if(pp[i].FluidType == FLUID_DM) {break;} /* the dark fluid has no coupling to baryonic radiation */
+#endif
+        double vol_inv = cell[i].Density*All.cf_a3inv/pp[i].Mass, f_kappa_abs = rt_absorb_frac_albedo(i,kfreq, pp, cell), flux_mag=0, erad_i=0, flux_corr=0, work_band=0, rmag=0;
+        Vec3<double> vel_i = {}, vdot_h = {}, flux_i = {}, radacc_thisband = {};
+        erad_i = cell[i].Rad_E_gamma_Pred[kfreq]*vol_inv; // radiation energy density, needed below
+        flux_i = cell[i].Rad_Flux_Pred[kfreq] * vol_inv; vel_i = cell[i].VelPred * (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS/All.cf_atime); /* c_r/c in the mixed frame; zero in the comoving frame, which has no v.F work term (its P:grad(v) term replaces it) */ flux_mag = flux_i.norm_sq();
+        vdot_h = (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * erad_i * (vel_i + cell[i].ET[kfreq].matvec(vel_i)); // P_rad term + eI term //
+        double flux_thin = erad_i * C_LIGHT_CODE_REDUCED; if(flux_mag>0) {flux_mag=sqrt(flux_mag);} else {flux_mag=1.e-20*flux_thin;}
+        if(flux_mag > 0) {flux_corr = DMIN(1., flux_thin/flux_mag); // restrict flux here (b/c drifted can exceed physical b/c of integration errors
+#if defined(RT_ENABLE_R15_GRADIENTFIX)
+            flux_corr = flux_thin/flux_mag; // set to maximum (optically thin limit)
+#endif
+        }
+        double L_particle=pp[i].Get_Particle_Size()*All.cf_atime, Sigma_particle=pp[i].Mass/(M_PI*L_particle*L_particle), abs_per_kappa_dt=C_LIGHT_CODE_REDUCED*(cell[i].Density*All.cf_a3inv)*dt_rt; // effective surface density through particle & fractional absorption over timestep
+        int checker_int = 0; // normal default: only use the corrections below for bands which dont re-emit to the same band
+        checker_int = 1; // actually here and above now changed to use the slabfac corrections for all bands. in the resolved limit this should still be correct because the re-emitted photons should be isotropic: otherwise you run into linear momentum conservation problems. this is only an issue if the source is at the center of the distribution.
+        double slabfac_rp=1; if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int) {slabfac_rp=slab_averaging_function(f_kappa_abs*cell[i].Rad_Kappa[kfreq]*Sigma_particle) * slab_averaging_function(f_kappa_abs*cell[i].Rad_Kappa[kfreq]*abs_per_kappa_dt);} // reduction factor for absorption over dt
+        radacc_thisband = (slabfac_rp * (cell[i].Rad_Kappa[kfreq]/C_LIGHT_CODE_REDUCED)) * (flux_corr * flux_i - vdot_h); rmag = radacc_thisband.norm_sq(); // acceleration term before accounting for the 'work' term, which is calculated separately in the absorption/emission loop
+        if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int && f_kappa_abs > MIN_REAL_NUMBER && rmag > MIN_REAL_NUMBER && dt_rt > 0 && pp[i].Mass > 0) { // bands that destroy photons upon absorption (e.g. ionization, dust absorption) should limit the imparted momentum to the total photon momentum available - the flux in the solver normally prevents this but this addresses some edge cases with e.g. pathological ICs, rapidly-varying kappa, etc.
+            rmag=sqrt(rmag); double r_from_abs=f_kappa_abs*rmag, abs_dt=rt_absorption_rate(i,kfreq, pp, cell)*dt_rt, dE_abs=erad_i*(1.-exp(-abs_dt)); if(abs_dt<0.01) {dE_abs=erad_i*abs_dt;}
+            double rmag_max_abs=dE_abs/(vol_inv*pp[i].Mass*C_LIGHT_CODE_REDUCED*dt_rt); if(rmag_max_abs<r_from_abs) {double cfac=1.+(rmag_max_abs-r_from_abs)/rmag; if(cfac>0 && cfac<1) {radacc_thisband *= cfac;}}
+        }
+        radacc += radacc_thisband; work_band = dot(radacc_thisband, vel_i) * pp[i].Mass; // PdV work done by photons [absorbed ones are fully-destroyed, so their loss of energy and momentum is already accounted for by their deletion in this limit -- note that we have to be careful about the RSOL factors here! //
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES
+        f_kappa_abs = 0;
+#endif
+        cell[i].Dt_Rad_E_gamma[kfreq] += (2.*f_kappa_abs-1.)*work_band; // loss/gain term for the radiation field itself
+#ifdef TRANSPORT_SUBCYCLE
+        cell[i].Dt_Rad_E_gamma_Work[kfreq] += (2.*f_kappa_abs-1.)*work_band; // save work term separately for subcycle restoration
+#endif
+        double du_radwork = (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * 2.*f_kappa_abs*work_band / pp[i].Mass;
+        cell[i].DtInternalEnergy -= du_radwork; // correct for rsol factor above which reduced vel_i by rsol; -only- add back this term for gas
+    }
+    /* now actually set the frequency-integrated cell values as needed */
+#ifdef RT_RAD_PRESSURE_OUTPUT
+    cell[i].Rad_Accel = radacc; // physical units, as desired
+#else
+    cell[i].HydroAccel += radacc; // physical units, as desired
+#endif
+#else
+    (void)dt_rt;
+#endif
+#if defined(RT_RADPRESSURE_IN_HYDRO) && !defined(CBE_INTEGRATOR_RADIATION)
+    {
+        int kfreq; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {
+#ifdef HYDRO_MULTIFLUID_DM
+            if(pp[i].FluidType == FLUID_DM) {break;} /* the dark fluid has no coupling to baryonic radiation */
+#endif
+            double fac = (1./3.) * cell[i].flux_limiter(kfreq) * cell[i].Rad_E_gamma_Pred[kfreq] * pp[i].Particle_DivVel*All.cf_a2inv * (1.-2.*rt_absorb_frac_albedo(i, kfreq, pp, cell));
+            cell[i].Dt_Rad_E_gamma[kfreq] -= (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * fac; cell[i].DtInternalEnergy += fac / pp[i].Mass; /* exact energy conservation; for appropriate RSOL definitions - careful of terms here where beta arises */
+        }
+    }
+#else
+    (void)i; (void)pp; (void)cell;
+#endif
+}
 #endif /* RADTRANSFER */
 
 
@@ -2620,6 +2726,7 @@ double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_d
 #include "../galaxy_sf/stellar_evolution_functions.h"
 #include "../sinks/sink_functions.h"
 #include "../core/predict_functions.h"
+#include "../galaxy_sf/stellar_evolution_tables.h"
 
 #define SET_ACTIVE_RT_CHECK() if(mode<0) {return 1;} else {active_check=1;}
 
@@ -2773,6 +2880,55 @@ KOKKOS_INLINE_FUNCTION int rt_get_lum_band_stellarpopulation(int i, int mode, do
 {
     if(!is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn)) {return 0;} // only star-type particles act in this subroutine //
     if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {return 0;} // (P[].Mass is SSOT for particle mass; CellP[].Mass is gas-only and uninitialized for stars)
+#ifdef GALSF_RESOLVEDISM /* single stars: band luminosities from the stellar tables at the drawn mass, birth metallicity and age (pfhopkins/gizmo#69) */
+    {
+        if(pp[i].StarIdx <= 0) {return 0;} // no record: no source
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const StellarTablesView T = All.StellarTablesDev;
+#else
+        const StellarTablesView T = stellar_tables_host_view();
+#endif
+        const int s = pp[i].StarIdx - 1; int active_check = 0;
+        StblCell c; stbl_idx_ZM(T, log10(All.SingleStarRecDev.M_drawn[s]), log10(All.SingleStarRecDev.Z_birth[s]), &c.iz, &c.fz, &c.im, &c.fm); // one grid search per star, read by every lookup below
+        const double t_ms = evaluate_time_since_t_initial_in_Gyr_core(pp[i].StellarAge) * 1.e9 - stbl_interp2d_at(T.t_PMS, c); // table age [yr]: since the start of the main sequence
+        if(!(t_ms > 0) || t_ms >= stbl_interp2d_at(T.lifetime_yr, c)) {return 0;} // dark before the main sequence and after death
+#if defined(RT_OPTICAL_NIR) || defined(RT_NUV) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_CHEM_PHOTOION)
+        SET_ACTIVE_RT_CHECK(); // a table band shines: mode < 0 is answered here, before any band lookup
+#endif
+        stbl_idx_bsearch(T.log_age, STBL_NAGE, log10(t_ms), &c.ia, &c.fa);
+#define STAR_TABLE_LUM(col) (stbl_unlog(stbl_interp3d_at(T.col, c)) / UNIT_LUM_IN_CGS) /* table [erg/s] to code units; the caller applies the reduced speed of light */
+#ifdef RT_INFRARED
+        lum[RT_FREQ_BIN_INFRARED] = 0; // no direct infrared
+#endif
+#ifdef RT_OPTICAL_NIR
+        lum[RT_FREQ_BIN_OPTICAL_NIR] = STAR_TABLE_LUM(log_L_OPT_NIR); // table: 0.4-3.4 eV
+#endif
+#ifdef RT_NUV
+        lum[RT_FREQ_BIN_NUV] = STAR_TABLE_LUM(log_L_NUV); // table: 3.4-8 eV
+#endif
+#ifdef RT_PHOTOELECTRIC
+        lum[RT_FREQ_BIN_PHOTOELECTRIC] = STAR_TABLE_LUM(log_L_FUV_M1); // 8-13.6 eV
+#endif
+#ifdef RT_LYMAN_WERNER
+        lum[RT_FREQ_BIN_LYMAN_WERNER] = STAR_TABLE_LUM(log_L_LW); // 11.2-13.6 eV, inside the photoelectric band
+#endif
+#ifdef RT_CHEM_PHOTOION
+#ifdef RT_PHOTOION_MULTIFREQUENCY /* each bin: the table's photon rate [1/s] at the bin's mean photon energy, since the chemistry counts photons */
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_Q_ion_H0) * All.rt_nu_eff_eV[RT_FREQ_BIN_H0] * ELECTRONVOLT_IN_ERGS; // 13.6-24.6 eV
+        lum[RT_FREQ_BIN_He0] = STAR_TABLE_LUM(log_Q_ion_He0) * All.rt_nu_eff_eV[RT_FREQ_BIN_He0] * ELECTRONVOLT_IN_ERGS; // 24.6-54.4 eV
+        {   /* one table rate above 54.4 eV: split into 54.4-70 and > 70 eV as the band energies L_ion_He1 : L_ion_He2, each over its bin's mean photon energy */
+            const double q = STAR_TABLE_LUM(log_Q_He1) * ELECTRONVOLT_IN_ERGS, n1 = STAR_TABLE_LUM(log_L_ion_He1) / All.rt_nu_eff_eV[RT_FREQ_BIN_He1], n2 = STAR_TABLE_LUM(log_L_ion_He2) / All.rt_nu_eff_eV[RT_FREQ_BIN_He2];
+            const double f1 = (n1 + n2 > 0) ? n1 / (n1 + n2) : 1; // no band energy: all in the lower bin
+            lum[RT_FREQ_BIN_He1] = q * f1 * All.rt_nu_eff_eV[RT_FREQ_BIN_He1]; lum[RT_FREQ_BIN_He2] = q * (1 - f1) * All.rt_nu_eff_eV[RT_FREQ_BIN_He2];
+        }
+#else
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_Q_ion) * All.rt_nu_eff_eV[RT_FREQ_BIN_H0] * ELECTRONVOLT_IN_ERGS; // one band: the table's photon rate [1/s] at the bin's mean photon energy, since the chemistry counts photons
+#endif
+#endif
+#undef STAR_TABLE_LUM
+        return active_check;
+    }
+#endif
     int active_check = 0; // default to inactive //
 #if defined(GALSF) /* basically none of these modules make sense without the GALSF module active */
     double star_age = evaluate_stellar_age_Gyr_core(i, pp), m_sol = pp[i].Mass * UNIT_MASS_IN_SOLAR; // (P[].Mass is SSOT for stellar mass; CellP[].Mass is zero for Type 4)

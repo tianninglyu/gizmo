@@ -39,6 +39,7 @@
 #include "../gravity/ags_functions.h"     /* ags_density_isactive_P, ags_return_minsoft_P */
 #endif
 #include "../gravity/forcetree.h"
+#include "../gravity/gpu_gravity_tree.h"
 #include "../gravity/force_node_drift_sync.h"  /* tree_node_bring_current */
 #include "../gravity/gpu_topology_finalize.h"  /* gpu_tree_node_arrays_on_device */
 #include "ghost_writeback.h"      /* ghost_get_num_local */
@@ -782,6 +783,7 @@ inline void host_tree_fill_node_from_canonical(ModeBHostNode &dst, int no)
 void mode_b_host_tree_invalidate(bool invalidate_particles)
 {
     if(invalidate_particles) {host_walk_shadow_invalidate();}
+    grav_host_tree_invalidate();
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
@@ -789,6 +791,7 @@ void mode_b_host_tree_invalidate(bool invalidate_particles)
 
 void mode_b_host_tree_free(void)
 {
+    grav_host_tree_free();
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     g_host_tree.valid = 0;
@@ -960,16 +963,18 @@ void mode_b_host_tree_sync_node(int no)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    grav_host_tree_sync_node(no);
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !Nodes || !Extnodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
     if(off < 0 || off >= g_host_tree.view.num_nodes) {return;}
     host_tree_fill_node_from_canonical(g_host_tree.m_nodes[off], no);
 }
 
-void mode_b_host_tree_sync_nodes(const int *nodes, int n)
+void mode_b_host_tree_sync_nodes(const int *nodes, int n, bool include_grav)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    if(include_grav) {grav_host_tree_sync_nodes(nodes, n);}
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
     const int base = g_host_tree.view.tree_base;
     const int num  = g_host_tree.view.num_nodes;
@@ -982,16 +987,17 @@ void mode_b_host_tree_sync_nodes(const int *nodes, int n)
     }
 }
 
-void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host)
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host, bool include_grav)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    if(include_grav) {grav_host_tree_sync_nodes_from_device(node_list_dev, n, node_list_host);}
     if(mode_b_host_tree_view_if_ready() == nullptr || !node_list_dev || n <= 0) {return;}
     if(gpu_mode_b_host_tree_sync_nodes_device(g_host_tree.m_nodes, node_list_dev, n,
                                               g_host_tree.view.tree_base, g_host_tree.view.num_nodes) != 0)
     {
         if(node_list_host) {
-            mode_b_host_tree_sync_nodes(node_list_host, n);
+            mode_b_host_tree_sync_nodes(node_list_host, n, false);
         } else {
             mode_b_host_tree_invalidate(false);
         }
@@ -1002,6 +1008,10 @@ void mode_b_host_tree_refresh_nodes_from_device(void)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    /* Do NOT invalidate GravHostTreeView here: callers are gpu_force_drift_nodes() (which
+     * only advances node times already predicted read-only by grav_host_predict_node),
+     * gpu_force_update_hmax() (gravity does not read hmax), and gpu_force_kick() (which
+     * handles GravHostTreeView sync/invalidation directly via claim_list_dev). */
     if(mode_b_host_tree_view_if_ready() == nullptr) {return;}
     if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes) != 0)
     {
@@ -1014,6 +1024,7 @@ void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    grav_host_tree_sync_node(father);
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !g_host_tree.m_nextnode || !g_host_tree.m_father) {return;}
     if(iparent < 0 || iparent >= g_host_tree.view.tree_slots ||
        ichild < 0 || ichild >= g_host_tree.view.tree_slots)
@@ -1039,6 +1050,10 @@ uint64_t mode_b_host_tree_bound_epoch(void)
 
 void mode_b_host_tree_note_bound_change(void)
 {
+    /* Do NOT invalidate GravHostTreeView here: force_update_tree() and hmax/motion-bound
+     * routines call this on every step after already syncing every mutated gravity node
+     * via mode_b_host_tree_sync_node*(). Topology pointer rewrites in merge_split.cc
+     * invalidate GravHostTreeView directly. */
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
 }
@@ -1151,6 +1166,10 @@ static void mode_b_walk_impl(const double pos[3],
             if(hv && off >= 0 && off < hv->num_nodes) {
                 const ModeBHostNode &hn = hv->nodes[off];
                 if(stop_at_toplevel && (hn.bitflags & (1u << BITFLAG_TOPLEVEL))) return;
+                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(hn.bitflags) & type_mask)) {
+                    no = hn.sibling;
+                    continue;
+                }
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, type_mask, j_reach_scale,
                                                 &last_node_ti, &last_dt_widen, &node_len, &node_h);
@@ -1187,6 +1206,10 @@ static void mode_b_walk_impl(const double pos[3],
                 /* Receiver (legacy mode==1): re-entering the top-level tree means
                  * the exported branch is done. */
                 if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
+                if(export_out == nullptr && type_mask && TypePresenceMaskTrusted && !(NODE_TYPE_PRESENCE(nop->u.d.bitflags) & type_mask)) {
+                    no = nop->u.d.sibling;
+                    continue;
+                }
                 /* Read-only prediction of box length and (for SYMMETRIC) per-type bands at ti_now. */
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_node_bounds(no, ti_now, oneway, type_mask, j_reach_scale,
@@ -1443,6 +1466,202 @@ void mode_b_walk_and_export_split(const double pos[3],
     {
         sink.add(DomainTask[leaf], DomainNodeIndex[leaf]);
     }
+}
+
+int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, double j_reach_scale,
+                                   std::vector<struct GxTopFilterNode> &out,
+                                   double *srm_root_half_out)
+{
+    out.clear();
+    if(srm_root_half_out) {*srm_root_half_out = 0.0;}
+#if defined(BOX_SHEARING) || defined(SHEARING_BOX)
+    (void)search_mode; (void)supply_mask; (void)j_reach_scale;
+    return -1;
+#else
+    if(NTask <= 1 || All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL) {return -1;}
+    const ModeBTopleafMap *topleaf_map_ptr = nullptr;
+    try { topleaf_map_ptr = &mode_b_topleaf_map_current(); }
+    catch(const std::bad_alloc &) { return -1; }
+    const ModeBTopleafMap &topleaf_map = *topleaf_map_ptr;
+    if(topleaf_map.topnode_map_size <= 0) {return -1;}
+    const int tree_base    = All.TreeNodeIndexBase;
+    const int tree_slots   = All.TreeParticleSlots;
+    const int foreign_start = tree_base + MaxNodes;
+    const int pseudo_start = foreign_start + MaxForeignNodes;
+    const integertime ti_now = All.Ti_Current;
+    const int oneway = (search_mode == MODE_B_SEARCH_ONEWAY) ? 1 : 0;
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!hv && gpu_tree_node_arrays_on_device()) {return -1;}
+    /* When source_reach_map is active for SYMMETRIC discovery, tighten remote leaves' j-side
+     * sym_h to 0 (retaining full sym_h only on fallback leaves) and include own topleaves that
+     * actually receive non-fallback SourceReachEntry records as pass-through leaves. This removes
+     * domain-wide sym_h bloat caused by giant low-density remote cells while staying 100% exact
+     * (zero false negatives; queries outside the root build cube pass via srm_root_half_out). */
+    const SourceReachSplitPrep *srm_prep = nullptr;
+    double srm_root_half = 0.0;
+    if(!oneway && srm_root_half_out && source_reach_map_tests_members()) {
+        const double rhalf = source_reach_map_root_build_half_len();
+        if(rhalf > 0.0) {
+            const SourceReachSplitPrep &sp = source_reach_map_get_split_prep(supply_mask, j_reach_scale);
+            if(sp.valid && (int)sp.remote.size() >= NTopleaves) {
+                srm_prep = &sp;
+                srm_root_half = rhalf;
+            }
+        }
+    }
+    integertime last_node_ti = ti_now;
+    double last_dt_widen = 0.0;
+    static constexpr int MAX_FILTER_NODES = 131072;
+    static constexpr int MAX_DEPTH = 64;
+    bool aborted = false;
+
+    auto node_props = [&](int no, double center[3], double *len_out, double *h_out, int *child_out, int *sib_out) -> bool {
+        const int off = no - tree_base;
+        if(hv && off >= 0 && off < hv->num_nodes) {
+            const ModeBHostNode &hn = hv->nodes[off];
+            double nlen = 0.0, nh = 0.0;
+            mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, supply_mask, j_reach_scale,
+                                            &last_node_ti, &last_dt_widen, &nlen, &nh);
+            center[0] = hn.center[0]; center[1] = hn.center[1]; center[2] = hn.center[2];
+            *len_out = nlen;
+            *h_out = oneway ? 0.0 : nh;
+            *child_out = hn.nextnode;
+            *sib_out = hn.sibling;
+            return true;
+        }
+        if(no < tree_base || no >= foreign_start) {return false;}
+        struct NODE *nop = &Nodes[no];
+        double nlen = 0.0, nh = 0.0;
+        mode_b_predict_node_bounds(no, ti_now, oneway, supply_mask, j_reach_scale,
+                                   &last_node_ti, &last_dt_widen, &nlen, &nh);
+        center[0] = (double)nop->center[0]; center[1] = (double)nop->center[1]; center[2] = (double)nop->center[2];
+        *len_out = nlen;
+        *h_out = oneway ? 0.0 : nh;
+        *child_out = nop->u.d.nextnode;
+        *sib_out = nop->u.d.sibling;
+        return true;
+    };
+
+    /* Pre-order DFS returning true iff subtree rooted at `no` contains >=1 kept boundary/remote leaf. */
+    auto build_rec = [&](auto &&self, int no, int depth) -> bool {
+        if(aborted || depth > MAX_DEPTH || (int)out.size() >= MAX_FILTER_NODES) {aborted = true; return false;}
+        double center[3] = {0, 0, 0}, nlen = 0.0, nh = 0.0;
+        int child = -1, sib = -1;
+        if(!node_props(no, center, &nlen, &nh, &child, &sib)) {aborted = true; return false;}
+        const int leaf = topleaf_map.topleaf_of(no, tree_base);
+        if(leaf >= 0) {
+            if(DomainTask[leaf] == ThisTask) {
+                if(!srm_prep || source_reach_map_own_leaf_has_active_recv(leaf, supply_mask, *srm_prep) == 0) {
+                    return false;
+                }
+                struct GxTopFilterNode fn;
+                fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+                fn.len = nlen; fn.sym_h = 0.0;
+                fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 1;
+                out.push_back(fn);
+                return true;
+            }
+            struct GxTopFilterNode fn;
+            fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+            fn.len = nlen;
+            fn.sym_h = (srm_prep && !srm_prep->remote[(size_t)leaf].fallback) ? 0.0 : nh;
+            fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 1;
+            out.push_back(fn);
+            return true;
+        }
+        const size_t my_idx = out.size();
+        struct GxTopFilterNode fn;
+        fn.center[0] = center[0]; fn.center[1] = center[1]; fn.center[2] = center[2];
+        fn.len = nlen; fn.sym_h = nh;
+        fn.nextnode = -1; fn.sibling = -1; fn.is_remote = 0;
+        out.push_back(fn);
+
+        bool any_remote = false;
+        bool conservative_remote = false;
+        double max_child_sym_h = 0.0;
+        int c = child;
+        int guard = 0;
+        while(c >= 0 && c != sib) {
+            if(++guard > 262144) {aborted = true; return false;}
+            if(c < tree_slots) {
+                c = hv ? hv->nextnode[c] : Nextnode[c];
+            } else if(c < tree_base) {
+                aborted = true; return false;
+            } else if(c < foreign_start) {
+                int c_child = -1, c_sib = -1;
+                double dummy_c[3], dummy_l = 0, dummy_h = 0;
+                if(!node_props(c, dummy_c, &dummy_l, &dummy_h, &c_child, &c_sib)) {aborted = true; return false;}
+                const size_t child_idx = out.size();
+                if(self(self, c, depth + 1)) {
+                    any_remote = true;
+                    if(srm_prep) {
+                        const struct GxTopFilterNode &ch = out[child_idx];
+                        if(ch.sym_h > max_child_sym_h) {max_child_sym_h = ch.sym_h;}
+                        /* Ensure parent box strictly encloses child box even under differential drift. */
+                        for(int ax = 0; ax < 3; ax++) {
+                            const double need_len = 2.0 * (fabs(ch.center[ax] - out[my_idx].center[ax]) + 0.5 * ch.len);
+                            if(need_len > out[my_idx].len) {out[my_idx].len = need_len;}
+                        }
+                    }
+                }
+                if(aborted) {return false;}
+                c = c_sib;
+            } else if(c < pseudo_start) {
+                /* Foreign node inside top-level subtree: conservatively mark parent remote. */
+                conservative_remote = true;
+                break;
+            } else {
+                const int pleaf = c - pseudo_start;
+                if(pleaf >= 0 && pleaf < NTopleaves && DomainTask[pleaf] != ThisTask) {
+                    conservative_remote = true;
+                    break;
+                }
+                c = (hv && pleaf >= 0 && pleaf < hv->ntopleaves)
+                    ? hv->nextnode[tree_slots + pleaf]
+                    : Nextnode[tree_slots + pleaf];
+            }
+        }
+        if(conservative_remote) {
+            out.resize(my_idx + 1);
+            out[my_idx].is_remote = 1;
+            out[my_idx].nextnode = -1;
+            out[my_idx].sym_h = nh;
+            return true;
+        }
+        if(!any_remote) {
+            out.resize(my_idx);
+            return false;
+        }
+        if(srm_prep) {out[my_idx].sym_h = max_child_sym_h;}
+        out[my_idx].nextnode = (int)(my_idx + 1);
+        out[my_idx].sibling = (int)out.size();
+        return true;
+    };
+
+    try {
+        out.reserve((size_t)((NTopleaves > 0 && NTopleaves < 65536) ? (NTopleaves * 2) : 1024));
+        (void)build_rec(build_rec, tree_base, 0);
+    } catch(const std::bad_alloc &) {
+        out.clear();
+        return -1;
+    }
+    if(aborted || out.empty()) {
+        out.clear();
+        return -1;
+    }
+    if(srm_prep && srm_root_half_out) {*srm_root_half_out = srm_root_half;}
+    /* In pre-order DFS flattening, a leaf's next node is i + 1 (or -1 at end), and an internal
+     * node's sibling was stamped with its subtree end index (convert == n to -1). */
+    const int n = (int)out.size();
+    for(int i = 0; i < n; i++) {
+        if(out[(size_t)i].nextnode < 0) {
+            out[(size_t)i].sibling = (i + 1 < n) ? (i + 1) : -1;
+        } else if(out[(size_t)i].sibling >= n) {
+            out[(size_t)i].sibling = -1;
+        }
+    }
+    return n;
+#endif
 }
 
 /* RECEIVER walk: resume from each exported start-node (open its children like
