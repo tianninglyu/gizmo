@@ -179,16 +179,26 @@ double mechanical_fb_calculate_eventrates_SNe(int i, double dt)
 #endif
 
     double renorm = calculate_relative_light_to_mass_ratio_from_imf(star_age,i,1); // account for higher # of O-stars with a different IMF
+    const double exposure = (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR);
+    auto sample = [&](double mean, int draw) {
+        const double whole = floor(mean);
+        return whole + (particle_random_number(i, SN_EVENT_RNG_SALT, (uint64_t)All.Ti_Current, draw) < mean-whole);
+    };
+#ifdef GALSF_SFR_IMF_SAMPLING
+    // Keep the ordinary Ia draw independent of any surviving O-stars. At agemax the rate is still CC.
+    const bool late = star_age > agemax;
+    const double n_ia = late ? sample(RSNe * exposure, 0) : 0.;
+    const double cc_rate = (late ? 2.516e-4 : RSNe) * renorm;
+    const double remaining = floor(DMAX(0., P[i].IMF_NumMassiveStars));
+    const double mean_cc = DMIN(remaining, cc_rate * exposure);
+    const double n_cc = mean_cc > 0 ? sample(mean_cc, late ? 1 : 0) : 0.;
+    P[i].CCSNe_ThisTimeStep = n_cc;
+    P[i].SNe_ThisTimeStep = n_cc + n_ia;
+    RSNe = (late ? RSNe : 0.) + (exposure > 0 ? mean_cc / exposure : 0.);
+#else
     if(star_age<agemax) {RSNe *= renorm;}
-#ifdef GALSF_SFR_IMF_SAMPLING
-    if(star_age>agemax && P[i].IMF_NumMassiveStars>0) {RSNe += 2.516e-4*renorm;} // account for un-exploded O-stars
+    P[i].SNe_ThisTimeStep = sample(RSNe * exposure, 0);
 #endif
-    double p = RSNe * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR); // unit conversion factor
-    double n_sn_0=(float)floor(p); p-=n_sn_0; if(particle_random_number(i, SN_EVENT_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {n_sn_0++;} // determine if SNe occurs
-#ifdef GALSF_SFR_IMF_SAMPLING
-    if(star_age<agemax && P[i].IMF_NumMassiveStars<n_sn_0) {n_sn_0=P[i].IMF_NumMassiveStars;} // limit to number of O-stars for SNe //
-#endif
-    P[i].SNe_ThisTimeStep = n_sn_0; // assign to particle
     return RSNe;
 }
 
@@ -432,26 +442,49 @@ double SNe_energy_per_event(int i, int SNeIaFlag)
 
 void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
 {
-    int k; if(P[i].SNe_ThisTimeStep<=0) {in->Msne=0; return;} // no event
-    double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
-    double Msne=10.5; if(SNeIaFlag) {Msne=1.4;} // average ejecta mass for single event (normalized to give total mass loss correctly)
+    const double total = P[i].SNe_ThisTimeStep;
+    if(total<=0) {in->Msne=0; return;}
+    const double age = evaluate_stellar_age_Gyr(i);
+#ifdef GALSF_SFR_IMF_SAMPLING
+    const double n_cc = P[i].CCSNe_ThisTimeStep;
+#else
+    const double n_cc = SNe_are_type_Ia(age) ? 0. : total;
+#endif
+    // Combine both channels for the mechanical pass, conserving energy and each species mass.
+    double mass = 0., energy = 0.;
 #ifdef METALS
-    double yields[NUM_METAL_SPECIES]={0}; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne); // call subroutine to collect the yields
-    for(k=0;k<NUM_METAL_SPECIES;k++) {in->yields[k]=yields[k];} // assign them back to the vector
+    double species_mass[NUM_METAL_SPECIES]={};
 #endif
-    in->Msne = P[i].SNe_ThisTimeStep * (Msne/UNIT_MASS_IN_SOLAR); // total mass in code units
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    if(is_particle_single_star_eligible(i)) {in->Msne = P[i].Mass;} // conserve mass and destroy star completely
+    for(int ia=0; ia<=1; ++ia) {
+        const double count = ia ? total-n_cc : n_cc;
+        if(count<=0) {continue;}
+        double ejecta = ia ? 1.4 : 10.5;
+#ifdef METALS
+        // Use the last tabulated CC progenitor for late events, without extrapolating.
+        const double yield_age = ia ? age : DMIN(age, SNe_core_collapse_max_age_Gyr());
+        double yields[NUM_METAL_SPECIES]={};
+        get_SNe_yields(yields,i,yield_age,ia,&ejecta);
+        for(int k=0;k<NUM_METAL_SPECIES;++k) {species_mass[k] += count*ejecta*yields[k];}
 #endif
-    double SNeEgy = P[i].SNe_ThisTimeStep * SNe_energy_per_event(i,SNeIaFlag);
-    in->SNe_v_ejecta = sqrt(2.0*SNeEgy/(in->Msne)); // v_ej in code units
+        mass += count*ejecta;
+        energy += count*SNe_energy_per_event(i,ia);
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-    if(P[i].Type == 4) {
-        double frac_spawned = 0.5;
-        MyFloat &pending_mass = SNeIaFlag ? P[i].unspawned_snia_mass : P[i].unspawned_wind_mass;
-        pending_mass += frac_spawned * in->Msne;
-        in->Msne *= 1.-frac_spawned;
-    } // designate some fraction of the SNe ejecta for spawning new high-res cells, instead of coupling to pre-existing neighbor cells //
+        if(P[i].Type == 4) {
+            MyFloat &pending = ia ? P[i].unspawned_snia_mass : P[i].unspawned_wind_mass;
+            pending += 0.5*count*ejecta/UNIT_MASS_IN_SOLAR;
+        }
+#endif
+    }
+#ifdef METALS
+    for(int k=0;k<NUM_METAL_SPECIES;++k) {in->yields[k]=species_mass[k]/mass;}
+#endif
+    in->Msne = mass / UNIT_MASS_IN_SOLAR;
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    if(is_particle_single_star_eligible(i)) {in->Msne = P[i].Mass;}
+#endif
+    in->SNe_v_ejecta = sqrt(2.*energy/in->Msne);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    if(P[i].Type == 4) {in->Msne *= 0.5;}
 #endif
 }
 

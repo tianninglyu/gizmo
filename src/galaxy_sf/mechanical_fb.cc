@@ -81,6 +81,9 @@ void determine_where_SNe_occur(void)
         if(walk_shadow && i >= 0 && i < shadow_n && walk_shadow[i].Type <= 1) {continue;}
 #endif
         P[i].SNe_ThisTimeStep=0;
+#if defined(GALSF_SFR_IMF_SAMPLING) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(GALSF_FB_MECHANICAL)
+        P[i].CCSNe_ThisTimeStep=0;
+#endif
 #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
         P[i].MassReturn_ThisTimeStep=0;
 #ifdef GALSF_FB_FIRE_RPROCESS
@@ -118,7 +121,14 @@ void determine_where_SNe_occur(void)
         double RSNe = mechanical_fb_calculate_eventrates(i,dt);
         rmean += RSNe; ptotal += RSNe * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR);
 #ifdef GALSF_SFR_IMF_SAMPLING
-        if(P[i].Type<5) {if(P[i].IMF_NumMassiveStars>0) {P[i].IMF_NumMassiveStars=DMAX(0,P[i].IMF_NumMassiveStars-P[i].SNe_ThisTimeStep);}} // lose an O-star for every SNe //
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(GALSF_FB_MECHANICAL)
+        const double massive_stars_lost = P[i].CCSNe_ThisTimeStep;
+#else
+        const double massive_stars_lost = P[i].SNe_ThisTimeStep;
+#endif
+        if(P[i].Type<5 && P[i].IMF_NumMassiveStars>0) {
+            P[i].IMF_NumMassiveStars = DMAX(0., P[i].IMF_NumMassiveStars - massive_stars_lost);
+        }
 #endif
         if(P[i].SNe_ThisTimeStep>0) {ntotal+=P[i].SNe_ThisTimeStep; nhosttotal++;}
         dtmean += dt;

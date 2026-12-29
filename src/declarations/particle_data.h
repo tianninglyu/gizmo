@@ -136,6 +136,9 @@ extern ALIGN(32) struct particle_data
     
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
     MyFloat SNe_ThisTimeStep; /* flag that indicated number of SNe for the particle in the timestep */
+#if defined(GALSF_SFR_IMF_SAMPLING) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(GALSF_FB_MECHANICAL)
+    MyFloat CCSNe_ThisTimeStep; /* subset of SNe_ThisTimeStep drawn from the massive-star reservoir */
+#endif
 #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     MyFloat MassReturn_ThisTimeStep; /* gas return from stellar winds */
 #ifdef GALSF_FB_FIRE_RPROCESS
